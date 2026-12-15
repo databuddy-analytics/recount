@@ -1,7 +1,7 @@
 import { writeReplayFile } from "../src/codec";
 import type { ReplayEvent, TimelineEvent } from "../src/index";
 import { createPlayer, type ReplayPlayer } from "../src/player";
-import type { DemoMessage } from "./messages";
+import type { HostMessage, ShopMessage } from "./messages";
 
 function element<T extends HTMLElement>(id: string, type: new () => T) {
 	const found = document.getElementById(id);
@@ -34,6 +34,9 @@ function bytes(count: number) {
 }
 
 async function gzipSize(text: string) {
+	if (typeof CompressionStream === "undefined") {
+		return undefined;
+	}
 	const stream = new Blob([text])
 		.stream()
 		.pipeThrough(new CompressionStream("gzip"));
@@ -52,7 +55,8 @@ async function measure() {
 		gzipSize(JSON.stringify(snapshot)),
 		writeReplayFile(snapshot).then((blob) => blob.size),
 	]);
-	jsonSize.textContent = bytes(json);
+	jsonSize.textContent =
+		json === undefined ? "not supported here" : bytes(json);
 	fileSize.textContent = bytes(file);
 }
 
@@ -64,7 +68,11 @@ function showTimeline() {
 	timelineView.scrollTop = timelineView.scrollHeight;
 }
 
+let session = 0;
+let recordedSize: { width: number; height: number } | undefined;
+
 function fit(size: { width: number; height: number }) {
+	recordedSize = size;
 	const stage = root.lastElementChild;
 	if (!(stage instanceof HTMLElement) || stage === empty) {
 		return;
@@ -89,9 +97,16 @@ function play() {
 	player.play(0);
 }
 
+function startRecording() {
+	session += 1;
+	const message: HostMessage = { kind: "start", session };
+	shop.contentWindow?.postMessage(message, location.origin);
+}
+
 function restart() {
 	player?.destroy();
 	player = undefined;
+	recordedSize = undefined;
 	events = [];
 	timeline = [];
 	empty.hidden = false;
@@ -101,14 +116,21 @@ function restart() {
 	jsonSize.textContent = bytes(0);
 	fileSize.textContent = bytes(0);
 	showTimeline();
-	shop.contentWindow?.location.reload();
+	startRecording();
 }
 
-addEventListener("message", (message: MessageEvent<DemoMessage>) => {
+addEventListener("message", (message: MessageEvent<ShopMessage>) => {
 	if (
 		message.origin !== location.origin ||
 		message.source !== shop.contentWindow
 	) {
+		return;
+	}
+	if (message.data.kind === "ready") {
+		restart();
+		return;
+	}
+	if (message.data.session !== session) {
 		return;
 	}
 	if (message.data.kind === "replay") {
@@ -121,5 +143,12 @@ addEventListener("message", (message: MessageEvent<DemoMessage>) => {
 	showTimeline();
 });
 
+new ResizeObserver(() => {
+	if (recordedSize) {
+		fit(recordedSize);
+	}
+}).observe(root);
+
 playButton.addEventListener("click", play);
+startRecording();
 restartButton.addEventListener("click", restart);
