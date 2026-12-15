@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish; must match package.json
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Check the requested version
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: bun -e 'import { version } from "./package.json"; if (version !== process.env.EXPECTED_VERSION) throw new Error(`package.json has ${version}, not ${process.env.EXPECTED_VERSION}`);'
+      - run: bun run lint
+      - run: bun run check-types
+      - run: bun run test
+      - name: Install Playwright browsers
+        run: bunx playwright install --with-deps chromium firefox webkit
+      - run: bun run test:browser
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only this job can mint the npm OIDC token, so it runs no repository or dependency code.
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@11.21.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist
+      - run: npm publish ./dist --ignore-scripts --provenance --access public
+
+  github-release:
+    name: Tag and GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/v$VERSION/CHANGELOG.md) and [npm](https://www.npmjs.com/package/@databuddy/replay/v/$VERSION)."
+
+  verify:
+    name: Install from npm
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Install the published version and import every entry
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          smoke_dir="$RUNNER_TEMP/smoke"
+          mkdir -p "$smoke_dir"
+          for attempt in {1..30}; do
+            if npm install --prefer-online --ignore-scripts --prefix "$smoke_dir" "@databuddy/replay@$EXPECTED_VERSION" --no-audit --no-fund; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              exit 1
+            fi
+            sleep 30
+          done
+          cd "$smoke_dir"
+          npm audit signatures
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { readFile } from "node:fs/promises";
+          const pkg = JSON.parse(await readFile("node_modules/@databuddy/replay/package.json", "utf8"));
+          assert.equal(pkg.version, process.env.EXPECTED_VERSION);
+          for (const entry of Object.keys(pkg.exports)) {
+            const specifier = entry === "." ? pkg.name : `${pkg.name}/${entry.slice(2)}`;
+            const exported = await import(specifier);
+            assert.ok(Object.keys(exported).length > 0, `${specifier} exports nothing`);
+          }
+          JS

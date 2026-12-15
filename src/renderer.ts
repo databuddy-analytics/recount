@@ -1,0 +1,1077 @@
+import {
+	EVENT_FULL_SNAPSHOT,
+	EVENT_INCREMENTAL_SNAPSHOT,
+	EVENT_META,
+	MEDIA_PAUSE,
+	MEDIA_PLAY,
+	MOUSE_BLUR,
+	MOUSE_CLICK,
+	MOUSE_FOCUS,
+	MOUSE_TOUCH_START,
+	NODE_CDATA,
+	NODE_COMMENT,
+	NODE_DOCUMENT,
+	NODE_DOCUMENT_TYPE,
+	NODE_ELEMENT,
+	NODE_TEXT,
+	SOURCE_ADOPTED_STYLE_SHEET,
+	SOURCE_DRAG,
+	SOURCE_INPUT,
+	SOURCE_MEDIA_INTERACTION,
+	SOURCE_MOUSE_INTERACTION,
+	SOURCE_MOUSE_MOVE,
+	SOURCE_MUTATION,
+	SOURCE_SCROLL,
+	SOURCE_SELECTION,
+	SOURCE_STYLE_DECLARATION,
+	SOURCE_STYLE_SHEET_RULE,
+	SOURCE_TOUCH_MOVE,
+	SOURCE_VIEWPORT_RESIZE,
+} from "./codes";
+import type {
+	Attributes,
+	AttributeMutation,
+	ReplayEvent,
+	IncrementalData,
+	MutationData,
+	SerializedNode,
+	StyleChange,
+	Viewport,
+} from "./events";
+
+export interface RenderOptions {
+	onResize?: (size: Viewport) => void;
+	onError?: (error: unknown) => void;
+	contentSecurityPolicy?: string;
+}
+
+const STRICT_POLICY =
+	"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+export function createReplayRenderer(
+	stage: HTMLElement,
+	{ onResize, onError, contentSecurityPolicy = STRICT_POLICY }: RenderOptions
+) {
+	const frame = stage.ownerDocument.createElement("iframe");
+	frame.setAttribute("sandbox", "allow-same-origin");
+	frame.referrerPolicy = "no-referrer";
+	frame.tabIndex = -1;
+	frame.title = "Recorded page";
+	frame.style.cssText = "display:block;pointer-events:none;border:0";
+	const cursor = stage.ownerDocument.createElement("div");
+	cursor.style.cssText =
+		"position:absolute;left:0;top:0;pointer-events:none;width:18px;height:18px;background:#4950f658;border:2px solid white;box-shadow:0 0 2px #0008;border-radius:50%";
+	cursor.hidden = true;
+	stage.append(frame, cursor);
+	const doc = frame.contentDocument;
+	if (!doc?.head) {
+		stage.remove();
+		throw new Error("This browser cannot open a scriptless replay frame.");
+	}
+	const secured = new WeakSet<Document>();
+	secureDocument(doc);
+	type RecordedNode = Document | ChildNode;
+	const nodes = new Map<number, RecordedNode>();
+	const ids = new WeakMap<Node, number>();
+	const sheets = new Map<number, CSSStyleSheet>();
+	const pauseSheets = new Map<Document, CSSStyleSheet>();
+	let paused = true;
+	const scrolls = new Map<Element | Document, ScrollToOptions>();
+	const hovered: Element[] = [];
+	const changedStyles = new Set<Element>();
+	const inlineSheets = new Set<Element>();
+	interface PlayingMedia {
+		element: HTMLMediaElement;
+		at: number;
+		time: number;
+	}
+	const playing = new Map<number, PlayingMedia>();
+	let timestamp = 0;
+	let pointer:
+		| { id: number; x: number; y: number; click?: boolean }
+		| undefined;
+	let selection: Selection | null = null;
+
+	function resize({ width, height }: Viewport) {
+		if (!(
+			Number.isFinite(width) &&
+			Number.isFinite(height) &&
+			width > 0 &&
+			height > 0
+		)) {
+			return;
+		}
+		frame.width = String(width);
+		frame.height = String(height);
+		stage.style.width = `${width}px`;
+		stage.style.height = `${height}px`;
+		onResize?.({ width, height });
+	}
+
+	function isDocument(node: Node | undefined): node is Document {
+		return node?.nodeType === Node.DOCUMENT_NODE;
+	}
+
+	function isElement(node: Node | undefined): node is Element {
+		return node?.nodeType === Node.ELEMENT_NODE;
+	}
+
+	function isContainer(node: Node | undefined) {
+		return isElement(node) || isDocument(node);
+	}
+
+	function getElement(id: number | undefined) {
+		const node = id === undefined ? undefined : nodes.get(id);
+		return isElement(node) ? node : undefined;
+	}
+
+	function setPaused(value: boolean) {
+		if (paused === value) {
+			return;
+		}
+		paused = value;
+		for (const sheet of pauseSheets.values()) {
+			sheet.disabled = !paused;
+		}
+	}
+
+	function adoptSheets(
+		root: Document | ShadowRoot,
+		styles: CSSStyleSheet[] = []
+	) {
+		const owner = isDocument(root) ? root : root.ownerDocument;
+		const win = owner.defaultView;
+		if (!win || !("adoptedStyleSheets" in root)) {
+			return;
+		}
+		let sheet = pauseSheets.get(owner);
+		if (!sheet) {
+			sheet = new win.CSSStyleSheet();
+			const pause =
+				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
+			sheet.replaceSync(
+				"CSSLayerBlockRule" in win ? `@layer{${pause}}` : pause
+			);
+			sheet.disabled = !paused;
+			pauseSheets.set(owner, sheet);
+		}
+		root.adoptedStyleSheets = [...styles, sheet];
+	}
+
+	function ensureShadowRoot(host: Element) {
+		if (host.shadowRoot) {
+			return host.shadowRoot;
+		}
+		const root = host.attachShadow({ mode: "open" });
+		adoptSheets(root);
+		return root;
+	}
+
+	function secureDocument(root: Document) {
+		if (secured.has(root)) {
+			return;
+		}
+		const policy = root.createElement("meta");
+		policy.httpEquiv = "Content-Security-Policy";
+		policy.content = contentSecurityPolicy;
+		root.head.append(policy);
+		secured.add(root);
+	}
+
+	function resetDocument(
+		root: Document,
+		data: Extract<SerializedNode, { type: typeof NODE_DOCUMENT }>
+	) {
+		const standards = data.compatMode
+			? data.compatMode === "CSS1Compat"
+			: data.childNodes.some((child) => child.type === NODE_DOCUMENT_TYPE);
+		if ((root.compatMode === "CSS1Compat") !== standards) {
+			root.open();
+			if (standards) {
+				root.write("<!doctype html>");
+			}
+			root.close();
+			secured.delete(root);
+		}
+		secureDocument(root);
+		root.replaceChildren();
+		adoptSheets(root);
+	}
+
+	function styleElement(node: Element | undefined) {
+		const win = node?.ownerDocument.defaultView;
+		return win &&
+			(node instanceof win.HTMLStyleElement ||
+				node instanceof win.SVGStyleElement)
+			? node
+			: undefined;
+	}
+
+	function rewriteHoverRule(rule: CSSRule) {
+		if (
+			"selectorText" in rule &&
+			typeof rule.selectorText === "string" &&
+			rule.selectorText.includes(":hover")
+		) {
+			rule.selectorText = rule.selectorText.replaceAll(
+				/\\.|"(?:\\.|[^"\\])*"|:hover\b/g,
+				(part) => (part === ":hover" ? "[data-rr-hover]" : part)
+			);
+		}
+		if (isGroup(rule)) {
+			for (const child of rule.cssRules) {
+				rewriteHoverRule(child);
+			}
+		}
+	}
+
+	function rewriteHoverSelectors(
+		sheet: CSSStyleSheet | null | undefined,
+		css: string
+	) {
+		if (sheet && /:hover/i.test(css)) {
+			for (const rule of sheet.cssRules) {
+				rewriteHoverRule(rule);
+			}
+		}
+	}
+
+	function hover(element: Element | undefined) {
+		let target = element;
+		if (target === hovered[0]) {
+			return;
+		}
+		for (const el of hovered) {
+			el.removeAttribute("data-rr-hover");
+		}
+		hovered.length = 0;
+		while (target && target !== frame) {
+			target.setAttribute("data-rr-hover", "");
+			hovered.push(target);
+			target =
+				target.assignedSlot ?? target.parentElement ?? hoverParent(target);
+		}
+	}
+
+	function hoverParent(element: Element): Element | undefined {
+		const root = element.getRootNode();
+		const win = element.ownerDocument.defaultView;
+		return win && root instanceof win.ShadowRoot
+			? root.host
+			: (win?.frameElement ?? undefined);
+	}
+
+	function childDocument(node: Element) {
+		const win = node.ownerDocument.defaultView;
+		return win && node instanceof win.HTMLIFrameElement
+			? node.contentDocument
+			: null;
+	}
+
+	function unregisterTree(node: Node) {
+		if (isDocument(node)) {
+			pauseSheets.delete(node);
+		}
+		const id = ids.get(node);
+		if (id !== undefined && nodes.get(id) === node) {
+			nodes.delete(id);
+			playing.delete(id);
+		}
+		if (isElement(node)) {
+			const child = childDocument(node);
+			if (child) {
+				unregisterTree(child);
+			}
+			if (node.shadowRoot) {
+				unregisterTree(node.shadowRoot);
+			}
+		}
+		for (let child = node.firstChild; child; child = child.nextSibling) {
+			unregisterTree(child);
+		}
+	}
+
+	function setAttribute(
+		el: Element,
+		name: string,
+		value: string | number | true | null | StyleChange
+	) {
+		const key = name.toLowerCase();
+		if (
+			!/^[a-z_:][a-z0-9._:-]*$/.test(key) ||
+			key.startsWith("on") ||
+			key.startsWith("rr_") ||
+			key === "srcdoc" ||
+			key === "selected" ||
+			key === "sandbox" ||
+			key === "autofocus" ||
+			key === "srcset" ||
+			key === "ping" ||
+			key === "action" ||
+			key === "formaction" ||
+			key === "is"
+		) {
+			return;
+		}
+		if (key === "src" && el.localName !== "img") {
+			return;
+		}
+		if (
+			key === "open" &&
+			value === null &&
+			el.localName === "dialog" &&
+			"close" in el &&
+			typeof el.close === "function"
+		) {
+			el.close();
+			return;
+		}
+		if (key === "href" || key === "xlink:href") {
+			if (typeof value === "string" && value.startsWith("#")) {
+				el.setAttribute("href", value);
+			} else if (el.localName === "a" && value !== null) {
+				el.setAttribute("href", "#");
+			} else {
+				el.removeAttribute("href");
+			}
+			return;
+		}
+		if (key === "_csstext") {
+			if (el.localName === "style" && typeof value === "string") {
+				el.textContent = value;
+				inlineSheets.add(el);
+			}
+			return;
+		}
+		if (value === null) {
+			el.removeAttribute(name);
+		} else if (typeof value === "object") {
+			if (key !== "style") {
+				return;
+			}
+			const win = el.ownerDocument.defaultView;
+			if (
+				!win ||
+				!(el instanceof win.HTMLElement || el instanceof win.SVGElement)
+			) {
+				return;
+			}
+			const style = el.style;
+			for (const [property, entry] of Object.entries(value)) {
+				if (entry === false) {
+					style.removeProperty(property);
+				} else if (Array.isArray(entry)) {
+					style.setProperty(property, entry[0], entry[1]);
+				} else {
+					style.setProperty(property, entry);
+				}
+			}
+		} else {
+			el.setAttribute(name, String(value));
+		}
+	}
+
+	function setAttributes(
+		el: Element,
+		attrs: Attributes | AttributeMutation["attributes"]
+	) {
+		const field =
+			el.localName === "input" ||
+			el.localName === "textarea" ||
+			el.localName === "select";
+		for (const [name, value] of Object.entries(attrs)) {
+			if (field && name.toLowerCase() === "autocomplete") {
+				continue;
+			}
+			setAttribute(el, name, value);
+		}
+		if (field) {
+			el.setAttribute("autocomplete", "off");
+		}
+	}
+
+	function restoreDialog(el: Element, mode: unknown) {
+		const win = el.ownerDocument.defaultView;
+		if (
+			win?.HTMLDialogElement &&
+			el instanceof win.HTMLDialogElement &&
+			el.open &&
+			el.isConnected
+		) {
+			if (mode === "modal") {
+				el.close();
+				el.showModal();
+			} else if (mode === "non-modal") {
+				el.close();
+				el.show();
+			}
+		}
+	}
+
+	const inert = new Set([
+		"script",
+		"base",
+		"object",
+		"embed",
+		"meta",
+		"portal",
+		"applet",
+		"frame",
+		"frameset",
+		"fencedframe",
+		"animate",
+		"animatemotion",
+		"animatetransform",
+		"set",
+		"discard",
+	]);
+	function trySetMediaControls(
+		element: HTMLMediaElement,
+		rate: unknown,
+		volume: unknown
+	) {
+		if (typeof volume === "number" && volume >= 0 && volume <= 1) {
+			element.volume = volume;
+		}
+		if (typeof rate === "number") {
+			try {
+				element.playbackRate = rate;
+			} catch (error) {
+				onError?.(error);
+			}
+		}
+	}
+
+	function mount(
+		parent: RecordedNode,
+		data: SerializedNode,
+		next?: RecordedNode
+	) {
+		let node: RecordedNode;
+		if (!isContainer(parent)) {
+			return;
+		}
+		const host = isElement(parent) ? parent : undefined;
+		const target = data.isShadow && host ? ensureShadowRoot(host) : parent;
+		const doc = isDocument(parent) ? parent : parent.ownerDocument;
+		switch (data.type) {
+			case NODE_DOCUMENT: {
+				const root = host ? childDocument(host) : doc;
+				if (!root) {
+					return;
+				}
+				if (host && ids.has(root)) {
+					unregisterTree(root);
+				}
+				resetDocument(root, data);
+				node = root;
+				break;
+			}
+			case NODE_DOCUMENT_TYPE: {
+				node = doc.implementation.createDocumentType("html", "", "");
+				break;
+			}
+			case NODE_ELEMENT: {
+				const tag = data.tagName.toLowerCase();
+				if (inert.has(tag) || !/^[a-z][a-z0-9-]*$/.test(tag)) {
+					return;
+				}
+				const win = doc.defaultView;
+				if (
+					data.isCustom &&
+					tag.includes("-") &&
+					win?.customElements &&
+					!win.customElements.get(tag)
+				) {
+					win.customElements.define(tag, class extends win.HTMLElement {});
+				}
+				const el =
+					tag === "link"
+						? doc.createElement("style")
+						: data.isSVG
+							? doc.createElementNS("http://www.w3.org/2000/svg", data.tagName)
+							: doc.createElement(tag);
+				if (tag === "iframe") {
+					el.setAttribute("sandbox", "allow-same-origin");
+				}
+				const attributes = data.attributes ?? {};
+				setAttributes(el, attributes);
+				const { rr_scrollLeft, rr_scrollTop, rr_width, rr_height, value } =
+					attributes;
+				if (el.localName === "style") {
+					changedStyles.add(el);
+				}
+				if (rr_scrollLeft || rr_scrollTop) {
+					scrolls.set(el, {
+						left: Number(rr_scrollLeft || 0),
+						top: Number(rr_scrollTop || 0),
+					});
+				}
+				if (rr_width) {
+					el.style.width = String(rr_width);
+				}
+				if (rr_height) {
+					el.style.height = String(rr_height);
+				}
+				if (tag === "textarea" && typeof value === "string" && "value" in el) {
+					el.value = value;
+				}
+				if (
+					(tag === "video" || tag === "audio") &&
+					win &&
+					el instanceof win.HTMLMediaElement
+				) {
+					el.muted = true;
+					if (attributes.rr_mediaLoop) {
+						el.loop = true;
+					}
+					trySetMediaControls(
+						el,
+						attributes.rr_mediaPlaybackRate,
+						attributes.rr_mediaVolume
+					);
+					const time =
+						typeof attributes.rr_mediaCurrentTime === "number"
+							? attributes.rr_mediaCurrentTime
+							: 0;
+					if (time) {
+						el.currentTime = time;
+					}
+					if (attributes.rr_mediaState === "played") {
+						playing.set(data.id, { element: el, at: timestamp, time });
+					}
+				}
+				if (tag === "canvas" && win && el instanceof win.HTMLCanvasElement) {
+					const src = attributes.rr_dataURL;
+					if (
+						typeof src === "string" &&
+						/^data:image\/(png|jpeg|webp);base64,/i.test(src)
+					) {
+						const image = new win.Image();
+						image.src = src;
+						image.decode().then(
+							() => {
+								if (el.isConnected && nodes.get(data.id) === el) {
+									el.getContext("2d")?.drawImage(image, 0, 0);
+								}
+							},
+							() => undefined
+						);
+					}
+				}
+				node = el;
+				break;
+			}
+			case NODE_CDATA:
+			case NODE_TEXT: {
+				if (
+					host?.localName === "style" &&
+					host.firstChild &&
+					!ids.has(host.firstChild)
+				) {
+					if (!inlineSheets.has(host)) {
+						host.firstChild.nodeValue = data.textContent;
+					}
+					nodes.set(data.id, host.firstChild);
+					ids.set(host.firstChild, data.id);
+					return;
+				}
+				node = doc.createTextNode(data.textContent);
+				break;
+			}
+			case NODE_COMMENT: {
+				node = doc.createComment(data.textContent);
+				break;
+			}
+			default: {
+				return;
+			}
+		}
+		if (data.type !== NODE_DOCUMENT) {
+			const previous = isDocument(target)
+				? isElement(node)
+					? target.documentElement
+					: data.type === NODE_DOCUMENT_TYPE
+						? target.doctype
+						: null
+				: null;
+			if (previous) {
+				unregisterTree(previous);
+				previous.replaceWith(node);
+			} else if (next && !isDocument(next) && next.parentNode === target) {
+				next.before(node);
+			} else {
+				target.append(node);
+			}
+		}
+		nodes.set(data.id, node);
+		ids.set(node, data.id);
+		if (data.type !== NODE_DOCUMENT && data.type !== NODE_ELEMENT) {
+			return;
+		}
+		const element = isElement(node) ? node : undefined;
+		if (element && data.isShadowHost) {
+			ensureShadowRoot(element);
+		}
+		for (const child of data.childNodes) {
+			mount(node, child);
+		}
+		if (element?.localName === "select" && "selectedIndex" in element) {
+			element.selectedIndex = -1;
+		}
+		if (element && data.type === NODE_ELEMENT && data.tagName === "dialog") {
+			restoreDialog(element, data.attributes?.rr_open_mode);
+		}
+	}
+
+	function childrenChanged(host: Element | null) {
+		if (host?.localName === "style") {
+			changedStyles.add(host);
+		} else if (host?.localName === "select" || host?.localName === "optgroup") {
+			const select = host.closest("select");
+			if (select) {
+				select.selectedIndex = -1;
+			}
+		}
+	}
+
+	function insertNodes(adds: MutationData["adds"]) {
+		const waiting = new Map<number, MutationData["adds"]>();
+		const ready: MutationData["adds"] = [];
+		function insert(add: MutationData["adds"][number], defer: boolean) {
+			const { parentId, previousId, nextId, node } = add;
+			const host = nodes.get(parentId);
+			const anchor = nextId ?? previousId;
+			const sibling = anchor ? nodes.get(anchor) : undefined;
+			const missing = host ? (sibling ? undefined : anchor) : parentId;
+			if (defer && missing && missing > 0) {
+				const group = waiting.get(missing) ?? [];
+				group.push(add);
+				waiting.set(missing, group);
+				return;
+			}
+			if (!host) {
+				return;
+			}
+			mount(host, node, nextId ? sibling : (sibling?.nextSibling ?? undefined));
+			if (isElement(host)) {
+				childrenChanged(host);
+			}
+			const dependents = waiting.get(node.id);
+			if (dependents) {
+				waiting.delete(node.id);
+				for (const dependent of dependents) {
+					ready.push(dependent);
+				}
+			}
+		}
+		for (const add of adds) {
+			insert(add, true);
+		}
+		for (const dependent of ready) {
+			insert(dependent, true);
+		}
+		if (!waiting.size) {
+			return;
+		}
+		const pending = new Set<number>();
+		for (const remaining of waiting.values()) {
+			for (const add of remaining) {
+				pending.add(add.node.id);
+			}
+		}
+		ready.length = 0;
+		for (const [id, group] of waiting) {
+			if (!pending.has(id)) {
+				for (const add of group) {
+					ready.push(add);
+				}
+			}
+		}
+		for (const dependent of ready) {
+			insert(dependent, false);
+		}
+	}
+
+	function ruleTarget(sheet: CSSStyleSheet, path: number | number[] = 0) {
+		if (typeof path === "number") {
+			return { parent: sheet, index: path };
+		}
+		let parent: CSSStyleSheet | CSSGroupingRule = sheet;
+		const groups = [...path];
+		const index = groups.pop() ?? 0;
+		for (const step of groups) {
+			const child: CSSRule | undefined = parent.cssRules[step];
+			if (!child || !isGroup(child)) {
+				return;
+			}
+			parent = child;
+		}
+		return { parent, index };
+	}
+
+	function isGroup(rule: CSSRule): rule is CSSGroupingRule {
+		return "cssRules" in rule && "insertRule" in rule;
+	}
+
+	function hasStyle(rule?: CSSRule): rule is CSSStyleRule {
+		return !!rule && "style" in rule;
+	}
+
+	function move(
+		scrolling: boolean,
+		point: { id: number; x: number; y: number }
+	) {
+		if (!scrolling) {
+			pointer = point;
+			return;
+		}
+		const node = nodes.get(point.id);
+		if (isContainer(node)) {
+			scrolls.set(node, { top: point.y, left: point.x });
+		}
+	}
+
+	function scrollOf(id: number) {
+		const node = nodes.get(id);
+		if (!isContainer(node)) {
+			return;
+		}
+		const pending = scrolls.get(node);
+		if (pending) {
+			return { x: pending.left ?? 0, y: pending.top ?? 0 };
+		}
+		const view = isDocument(node) ? node.defaultView : undefined;
+		if (view) {
+			return { x: view.scrollX, y: view.scrollY };
+		}
+		return isElement(node)
+			? { x: node.scrollLeft, y: node.scrollTop }
+			: undefined;
+	}
+
+	function applyChange(change: IncrementalData) {
+		switch (change.source) {
+			case SOURCE_MUTATION: {
+				for (const { id } of change.removes) {
+					const node = nodes.get(id);
+					if (!node || isDocument(node)) {
+						continue;
+					}
+					const parent = node.parentElement;
+					unregisterTree(node);
+					node.remove();
+					childrenChanged(parent);
+				}
+				if (change.adds.length) {
+					insertNodes(change.adds);
+				}
+				for (const { id, attributes } of change.attributes) {
+					const el = getElement(id);
+					if (el) {
+						setAttributes(el, attributes);
+						if (el.localName === "dialog") {
+							restoreDialog(el, attributes.rr_open_mode);
+						}
+					}
+				}
+				for (const { id, value } of change.texts) {
+					const node = nodes.get(id);
+					if (node) {
+						node.nodeValue = value;
+						if (node.parentElement?.localName === "style") {
+							changedStyles.add(node.parentElement);
+						}
+					}
+				}
+				return;
+			}
+			case SOURCE_MOUSE_MOVE:
+			case SOURCE_DRAG:
+			case SOURCE_TOUCH_MOVE: {
+				pointer = change.positions[0];
+				return;
+			}
+			case SOURCE_MOUSE_INTERACTION: {
+				const { x, y, id, type } = change;
+				if (x !== undefined && y !== undefined) {
+					pointer = {
+						x,
+						y,
+						id,
+						click: type === MOUSE_CLICK || type === MOUSE_TOUCH_START,
+					};
+				}
+				const el = getElement(id);
+				const win = el?.ownerDocument.defaultView;
+				if (win && el instanceof win.HTMLElement) {
+					if (type === MOUSE_FOCUS) {
+						el.focus({ preventScroll: true });
+					}
+					if (type === MOUSE_BLUR) {
+						el.blur();
+					}
+				}
+				return;
+			}
+			case SOURCE_SCROLL: {
+				move(true, change);
+				return;
+			}
+			case SOURCE_VIEWPORT_RESIZE: {
+				resize(change);
+				return;
+			}
+			case SOURCE_INPUT: {
+				const el = getElement(change.id);
+				const win = el?.ownerDocument.defaultView;
+				if (!win) {
+					return;
+				}
+				if (el instanceof win.HTMLInputElement) {
+					if (el.type !== "file") {
+						el.value = change.text;
+					}
+					el.checked = change.isChecked;
+				} else if (el instanceof win.HTMLTextAreaElement) {
+					el.value = change.text;
+				}
+				return;
+			}
+			case SOURCE_MEDIA_INTERACTION: {
+				const el = getElement(change.id);
+				const win = el?.ownerDocument.defaultView;
+				if (win && el instanceof win.HTMLMediaElement) {
+					const previous = playing.get(change.id);
+					const time =
+						change.currentTime ??
+						(previous ? mediaTime(previous, timestamp) : el.currentTime);
+					el.currentTime = time;
+					if (change.type === MEDIA_PAUSE) {
+						playing.delete(change.id);
+					} else if (previous || change.type === MEDIA_PLAY) {
+						playing.set(change.id, { element: el, at: timestamp, time });
+					}
+					trySetMediaControls(el, change.playbackRate, change.volume);
+					if (change.loop !== undefined) {
+						el.loop = change.loop;
+					}
+				}
+				return;
+			}
+			case SOURCE_STYLE_DECLARATION:
+			case SOURCE_STYLE_SHEET_RULE: {
+				const owner = styleElement(getElement(change.id));
+				const sheet =
+					change.styleId === undefined
+						? owner?.sheet
+						: sheets.get(change.styleId);
+				if (change.source === SOURCE_STYLE_DECLARATION) {
+					const location = sheet && ruleTarget(sheet, change.index);
+					const rule = location?.parent.cssRules[location.index];
+					if (hasStyle(rule)) {
+						if (change.set) {
+							const { property, value, priority } = change.set;
+							rule.style.setProperty(property, value, priority);
+						} else {
+							rule.style.removeProperty(change.remove.property);
+						}
+					}
+					return;
+				}
+				const css = change.replaceSync ?? change.replace;
+				if (css !== undefined) {
+					if (
+						owner?.firstChild?.nodeType === Node.TEXT_NODE &&
+						!owner.firstChild.nextSibling
+					) {
+						owner.firstChild.nodeValue = css;
+					} else if (owner) {
+						owner.textContent = css;
+					} else {
+						sheet?.replaceSync(css);
+					}
+					rewriteHoverSelectors(owner?.sheet ?? sheet, css);
+					return;
+				}
+				if (!sheet) {
+					return;
+				}
+				for (const { index } of change.removes ?? []) {
+					const target = ruleTarget(sheet, index);
+					target?.parent.deleteRule(target.index);
+				}
+				for (const { index, rule } of change.adds ?? []) {
+					const target = ruleTarget(sheet, index);
+					if (target) {
+						const inserted = target.parent.insertRule(rule, target.index);
+						const added = target.parent.cssRules[inserted];
+						if (added && /:hover/i.test(rule)) {
+							rewriteHoverRule(added);
+						}
+					}
+				}
+				return;
+			}
+			case SOURCE_ADOPTED_STYLE_SHEET: {
+				const node = nodes.get(change.id);
+				if (!isContainer(node)) {
+					return;
+				}
+				const root = isDocument(node) ? node : ensureShadowRoot(node);
+				const win = (isDocument(root) ? root : root.ownerDocument).defaultView;
+				if (!win) {
+					return;
+				}
+				for (const { styleId, rules } of change.styles ?? []) {
+					const sheet = sheets.get(styleId) ?? new win.CSSStyleSheet();
+					const css = rules.map(({ rule }) => rule).join("\n");
+					sheet.replaceSync(css);
+					rewriteHoverSelectors(sheet, css);
+					sheets.set(styleId, sheet);
+				}
+				adoptSheets(
+					root,
+					change.styleIds.flatMap((id) => sheets.get(id) ?? [])
+				);
+				return;
+			}
+			case SOURCE_SELECTION: {
+				selection?.removeAllRanges();
+				for (const range of change.ranges) {
+					const start = nodes.get(range.start);
+					const end = nodes.get(range.end);
+					const doc = start?.ownerDocument;
+					if (!start || !end || !doc) {
+						continue;
+					}
+					const selected = doc.createRange();
+					selected.setStart(start, range.startOffset);
+					selected.setEnd(end, range.endOffset);
+					selection = doc.getSelection();
+					selection?.addRange(selected);
+				}
+				break;
+			}
+			default: {
+				break;
+			}
+		}
+	}
+
+	function clearPageState() {
+		nodes.clear();
+		playing.clear();
+		sheets.clear();
+		pauseSheets.clear();
+		scrolls.clear();
+		changedStyles.clear();
+		hovered.length = 0;
+		pointer = undefined;
+		selection = null;
+		cursor.hidden = true;
+	}
+
+	function apply(event: ReplayEvent) {
+		timestamp = event.timestamp;
+		try {
+			if (event.type === EVENT_META) {
+				resize(event.data);
+			} else if (event.type === EVENT_FULL_SNAPSHOT && frame.contentDocument) {
+				clearPageState();
+				mount(frame.contentDocument, event.data.node);
+				scrolls.set(frame.contentDocument, event.data.initialOffset);
+			} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
+				applyChange(event.data);
+			}
+		} catch (error) {
+			onError?.(error);
+		} finally {
+			if (inlineSheets.size) {
+				inlineSheets.clear();
+			}
+		}
+	}
+
+	function mediaTime(state: PlayingMedia, now: number) {
+		return state.time + ((now - state.at) * state.element.playbackRate) / 1000;
+	}
+
+	function paint(now: number) {
+		for (const state of playing.values()) {
+			state.element.currentTime = mediaTime(state, now);
+		}
+		for (const el of changedStyles) {
+			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
+		}
+		changedStyles.clear();
+		const pointerTarget = pointer && nodes.get(pointer.id);
+		if (pointer) {
+			hover(isElement(pointerTarget) ? pointerTarget : undefined);
+		} else if (hovered.length && !hovered[0]?.isConnected) {
+			hover(undefined);
+		}
+		for (const [target, options] of scrolls) {
+			const scroller = isDocument(target) ? target.defaultView : target;
+			scroller?.scrollTo({ ...options, behavior: "instant" });
+		}
+		scrolls.clear();
+		if (
+			!pointer ||
+			!Number.isFinite(pointer.x) ||
+			!Number.isFinite(pointer.y)
+		) {
+			return;
+		}
+		let { x, y } = pointer;
+		let parent = pointerTarget?.ownerDocument?.defaultView?.frameElement;
+		while (parent && parent !== frame) {
+			const win = parent.ownerDocument.defaultView;
+			if (!win || !(parent instanceof win.HTMLIFrameElement)) {
+				break;
+			}
+			const rect = parent.getBoundingClientRect();
+			const { offsetWidth, offsetHeight } = parent;
+			x =
+				rect.left +
+				(x + parent.clientLeft) * (offsetWidth ? rect.width / offsetWidth : 1);
+			y =
+				rect.top +
+				(y + parent.clientTop) *
+					(offsetHeight ? rect.height / offsetHeight : 1);
+			parent = win.frameElement;
+		}
+		cursor.hidden = false;
+		cursor.style.transform = `translate3d(${x}px,${y}px,0) translate(-50%,-50%)`;
+		if (pointer.click && cursor.animate) {
+			cursor.animate(
+				[
+					{ boxShadow: "0 0 0 8px #4950f658" },
+					{ boxShadow: "0 0 0 0 transparent" },
+				],
+				{
+					duration: 200,
+					easing: "ease-out",
+				}
+			);
+		}
+		pointer = undefined;
+	}
+
+	return {
+		apply,
+		getNode(id: number) {
+			const node = nodes.get(id);
+			return node?.isConnected ? node : undefined;
+		},
+		move,
+		scrollOf,
+		resize,
+		paint,
+		setPaused,
+		destroy() {
+			clearPageState();
+			frame.remove();
+			cursor.remove();
+		},
+	};
+}

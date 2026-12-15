@@ -1,0 +1,655 @@
+{
+  "valid": [
+    {
+      "name": "A mouse batch preserves sample times and a change of target",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            500,
+            1,
+            [
+              [2, 5, 7.5, -75],
+              [3, 20, 5, -25]
+            ]
+          ]
+        ]
+      },
+      "events": [
+        {
+          "type": 3,
+          "timestamp": 500,
+          "data": {
+            "source": 1,
+            "positions": [
+              { "id": 2, "x": 5, "y": 7.5, "timeOffset": -75 },
+              { "id": 3, "x": 20, "y": 5, "timeOffset": -25 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A namespaced custom event stays literal and keeps structured JSON",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          {
+            "timestamp": 20,
+            "type": 5,
+            "data": {
+              "tag": "example.org:stage",
+              "payload": {
+                "step": 2,
+                "completed": false,
+                "details": [null, { "key\nname": "ok" }]
+              }
+            }
+          }
+        ]
+      },
+      "events": [
+        {
+          "timestamp": 20,
+          "type": 5,
+          "data": {
+            "tag": "example.org:stage",
+            "payload": {
+              "step": 2,
+              "completed": false,
+              "details": [null, { "key\nname": "ok" }]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Session with a document, implicit elements, an explicit ID jump and a click",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [100, "https://example.org/", 800, 600],
+          [
+            0,
+            -1,
+            [
+              1,
+              [
+                [2],
+                [
+                  "html",
+                  [
+                    ["head"],
+                    [
+                      "body",
+                      { "lang": "en" },
+                      [
+                        [
+                          {
+                            "type": 2,
+                            "id": 8,
+                            "tagName": "button",
+                            "attributes": {},
+                            "childNodes": []
+                          },
+                          ["Buy"]
+                        ]
+                      ]
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ],
+          [5, -2, { "source": 2, "type": 2, "id": 8, "x": 10, "y": 5 }]
+        ]
+      },
+      "events": [
+        {
+          "type": 4,
+          "timestamp": 100,
+          "data": {
+            "href": "https://example.org/",
+            "width": 800,
+            "height": 600
+          }
+        },
+        {
+          "type": 2,
+          "timestamp": 100,
+          "data": {
+            "node": {
+              "type": 0,
+              "id": 1,
+              "childNodes": [
+                {
+                  "type": 1,
+                  "id": 2,
+                  "name": "html",
+                  "publicId": "",
+                  "systemId": ""
+                },
+                {
+                  "type": 2,
+                  "id": 3,
+                  "tagName": "html",
+                  "attributes": {},
+                  "childNodes": [
+                    {
+                      "type": 2,
+                      "id": 4,
+                      "tagName": "head",
+                      "attributes": {},
+                      "childNodes": []
+                    },
+                    {
+                      "type": 2,
+                      "id": 5,
+                      "tagName": "body",
+                      "attributes": { "lang": "en" },
+                      "childNodes": [
+                        {
+                          "type": 2,
+                          "id": 8,
+                          "tagName": "button",
+                          "attributes": {},
+                          "childNodes": [
+                            { "type": 3, "id": 9, "textContent": "Buy" }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "initialOffset": { "left": 0, "top": 0 }
+          }
+        },
+        {
+          "type": 3,
+          "timestamp": 105,
+          "data": { "source": 2, "type": 2, "id": 8, "x": 10, "y": 5 }
+        }
+      ]
+    },
+    {
+      "name": "Mutation IDs reset per list and row while numbered text continues across additions",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            10,
+            0,
+            [
+              [5, "Item 9"],
+              [2, 1]
+            ],
+            [
+              [4, { "class": "on" }],
+              [2, { "class": null }]
+            ],
+            [
+              [10, 3, 8, ["li", [1]]],
+              [2, 3, -2, ["li", [1]]]
+            ],
+            [[14, 3]]
+          ],
+          { "type": 1, "timestamp": 20, "data": {} },
+          [
+            1,
+            0,
+            [[5, -4]],
+            [[4, { "class": null }]],
+            [[15, 3, null, ["li"]]],
+            [
+              [10, 3],
+              [2, 3]
+            ]
+          ]
+        ]
+      },
+      "events": [
+        {
+          "type": 3,
+          "timestamp": 10,
+          "data": {
+            "source": 0,
+            "texts": [
+              { "id": 5, "value": "Item 9" },
+              { "id": 7, "value": "Item 10" }
+            ],
+            "attributes": [
+              { "id": 4, "attributes": { "class": "on" } },
+              { "id": 6, "attributes": { "class": null } }
+            ],
+            "adds": [
+              {
+                "parentId": 3,
+                "nextId": 8,
+                "node": {
+                  "type": 2,
+                  "id": 10,
+                  "tagName": "li",
+                  "attributes": {},
+                  "childNodes": [
+                    { "type": 3, "id": 11, "textContent": "Item 11" }
+                  ]
+                }
+              },
+              {
+                "parentId": 3,
+                "nextId": 8,
+                "node": {
+                  "type": 2,
+                  "id": 12,
+                  "tagName": "li",
+                  "attributes": {},
+                  "childNodes": [
+                    { "type": 3, "id": 13, "textContent": "Item 12" }
+                  ]
+                }
+              }
+            ],
+            "removes": [{ "id": 14, "parentId": 3 }]
+          }
+        },
+        { "type": 1, "timestamp": 20, "data": {} },
+        {
+          "type": 3,
+          "timestamp": 21,
+          "data": {
+            "source": 0,
+            "texts": [{ "id": 5, "value": "Item 8" }],
+            "attributes": [{ "id": 4, "attributes": { "class": null } }],
+            "adds": [
+              {
+                "parentId": 3,
+                "nextId": null,
+                "node": {
+                  "type": 2,
+                  "id": 15,
+                  "tagName": "li",
+                  "attributes": {},
+                  "childNodes": []
+                }
+              }
+            ],
+            "removes": [
+              { "id": 10, "parentId": 3 },
+              { "id": 12, "parentId": 3 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Literal events reset time and preserve motion coordinates per source across targets",
+      "wire": {
+        "kind": "replay",
+        "events": [100, 5, { "type": 1, "timestamp": 120, "data": {} }, -2, 3],
+        "motion": [
+          [1, 3, 1, 3],
+          [8, 1, 9, 1],
+          [10, 0, 2, 0],
+          [5, 50, -1, 10]
+        ]
+      },
+      "events": [
+        {
+          "type": 3,
+          "timestamp": 100,
+          "data": {
+            "source": 1,
+            "positions": [{ "id": 8, "x": 10, "y": 5, "timeOffset": 0 }]
+          }
+        },
+        {
+          "type": 3,
+          "timestamp": 105,
+          "data": { "source": 3, "id": 1, "x": 0, "y": 50 }
+        },
+        { "type": 1, "timestamp": 120, "data": {} },
+        {
+          "type": 3,
+          "timestamp": 118,
+          "data": {
+            "source": 1,
+            "positions": [{ "id": 9, "x": 12, "y": 4, "timeOffset": 0 }]
+          }
+        },
+        {
+          "type": 3,
+          "timestamp": 121,
+          "data": { "source": 3, "id": 1, "x": 0, "y": 60 }
+        }
+      ]
+    }
+  ],
+  "timelines": [
+    {
+      "kind": "timeline",
+      "events": [
+        {
+          "offsetMs": 0,
+          "kind": "page",
+          "url": "https://example.org/",
+          "width": 800,
+          "height": 600
+        },
+        {
+          "offsetMs": 120,
+          "kind": "invalid",
+          "reason": "valueMissing",
+          "userTriggered": true,
+          "nodeId": 2,
+          "target": { "tag": "input", "type": "email", "label": "email" }
+        },
+        {
+          "offsetMs": 300,
+          "kind": "input",
+          "nodeId": 2,
+          "userTriggered": true
+        },
+        {
+          "offsetMs": 610,
+          "kind": "submit",
+          "nodeId": 3,
+          "userTriggered": true
+        }
+      ]
+    },
+    {
+      "kind": "timeline",
+      "events": [
+        { "kind": "snapshot", "index": 0, "offsetMs": 0 },
+        {
+          "kind": "click",
+          "index": 1,
+          "nodeId": 8,
+          "offsetMs": 5,
+          "x": 10,
+          "y": 5
+        }
+      ]
+    }
+  ],
+  "malformed": [
+    {
+      "name": "Touch point missing its offset",
+      "wire": { "kind": "replay", "events": [[10, 6, [[2, 5, 7]]]] }
+    },
+    {
+      "name": "Viewport missing its height",
+      "wire": { "kind": "replay", "events": [[0, "/", 800]] }
+    },
+    {
+      "name": "Document children must be an array",
+      "wire": { "kind": "replay", "events": [[0, -1, [1, {}]]] }
+    },
+    {
+      "name": "Null scroll offset cannot stand for an omitted offset",
+      "wire": { "kind": "replay", "events": [[0, -1, [1, []], null]] }
+    },
+    { "name": "Missing document kind", "wire": { "events": [] } },
+    { "name": "Bare event list", "wire": [] },
+    {
+      "name": "Inline motion tuple",
+      "wire": { "kind": "replay", "events": [[0, 3, 7, 1, 2]] }
+    },
+    {
+      "name": "Replay in timeline",
+      "wire": {
+        "kind": "timeline",
+        "events": [{ "timestamp": 0, "type": 1, "data": {} }]
+      }
+    },
+    {
+      "name": "Unknown timeline kind",
+      "wire": {
+        "kind": "timeline",
+        "events": [{ "kind": "unsafe", "offsetMs": 0 }]
+      }
+    },
+    {
+      "name": "Wrong fields for action",
+      "wire": {
+        "kind": "timeline",
+        "events": [{ "kind": "click", "nodeId": 2, "offsetMs": 0, "volume": 1 }]
+      }
+    },
+    {
+      "name": "Leaked input in timeline",
+      "wire": {
+        "kind": "timeline",
+        "events": [
+          { "kind": "input", "nodeId": 2, "offsetMs": 0, "text": "example" }
+        ]
+      }
+    },
+    {
+      "name": "Missing form trust",
+      "wire": {
+        "kind": "timeline",
+        "events": [{ "kind": "submit", "nodeId": 2, "offsetMs": 0 }]
+      }
+    },
+    {
+      "name": "Invalid target metadata",
+      "wire": {
+        "kind": "timeline",
+        "events": [
+          {
+            "kind": "focus",
+            "nodeId": 2,
+            "offsetMs": 0,
+            "target": { "tag": "input", "value": "example" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Unknown type",
+      "wire": {
+        "kind": "replay",
+        "events": [{ "type": 6, "timestamp": 10, "data": {} }]
+      }
+    },
+    {
+      "name": "Unknown source",
+      "wire": { "kind": "replay", "events": [[0, -2, { "source": 11 }]] }
+    },
+    {
+      "name": "Missing mutation lists",
+      "wire": { "kind": "replay", "events": [[0, -2, { "source": 0 }]] }
+    },
+    {
+      "name": "Mixed sheet targets",
+      "wire": {
+        "kind": "replay",
+        "events": [[0, -2, { "source": 8, "id": 2, "styleId": 4 }]]
+      }
+    },
+    {
+      "name": "Remove and set together",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            0,
+            -2,
+            {
+              "source": 13,
+              "id": 2,
+              "index": [0],
+              "remove": { "property": "margin" },
+              "set": { "property": "margin", "value": "0" }
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Extra text edit cell",
+      "wire": { "kind": "replay", "events": [[0, 0, [[1, "a", 2]], []]] }
+    },
+    {
+      "name": "Extra attribute edit cell",
+      "wire": { "kind": "replay", "events": [[0, 0, [], [[1, {}, null]]]] }
+    },
+    {
+      "name": "Branch header already has children",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            0,
+            -1,
+            [
+              {
+                "type": 0,
+                "id": 2,
+                "childNodes": [{ "type": 3, "id": 3, "textContent": "a" }]
+              },
+              []
+            ],
+            { "left": 0, "top": 0 }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Invalid nested node",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            0,
+            -1,
+            ["p", [{ "type": 3, "id": 2, "textContent": 42 }]],
+            { "left": 0, "top": 0 }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Invalid nested attribute",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [0, -1, ["p", { "class": ["raw"] }], { "left": 0, "top": 0 }]
+        ]
+      }
+    },
+    {
+      "name": "Unsafe index",
+      "wire": {
+        "kind": "timeline",
+        "events": [
+          { "kind": "snapshot", "offsetMs": 0, "index": 9007199254740992 }
+        ]
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "Implicit ID overflow",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            0,
+            -1,
+            [
+              { "type": 0, "id": 9007199254740991, "childNodes": [] },
+              ["a", "b"]
+            ],
+            { "left": 0, "top": 0 }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Text delta before any numbered string",
+      "wire": { "kind": "replay", "events": [[10, 0, [[2, 1]], []]] }
+    },
+    {
+      "name": "Negative reconstructed text suffix",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            10,
+            0,
+            [
+              [2, "Item 0"],
+              [1, -1]
+            ],
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Reconstructed text ID exceeds the safe integer range",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            10,
+            0,
+            [
+              [9007199254740991, "A"],
+              [1, "B"]
+            ],
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Added root ID differs from its delta",
+      "wire": {
+        "kind": "replay",
+        "events": [
+          [
+            10,
+            0,
+            [],
+            [],
+            [[4, 1, null, { "type": 3, "id": 5, "textContent": "x" }]],
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Unequal motion column lengths",
+      "wire": {
+        "kind": "replay",
+        "events": [10],
+        "motion": [[1], [3], [0], []]
+      }
+    },
+    {
+      "name": "More motion rows than samples",
+      "wire": {
+        "kind": "replay",
+        "events": [10, 5],
+        "motion": [[1], [3], [0], [0]]
+      }
+    },
+    {
+      "name": "Unused motion sample",
+      "wire": { "kind": "replay", "events": [], "motion": [[1], [3], [0], [0]] }
+    },
+    {
+      "name": "Non-motion source in motion columns",
+      "wire": {
+        "kind": "replay",
+        "events": [10],
+        "motion": [[2], [3], [0], [0]]
+      }
+    }
+  ]
+}

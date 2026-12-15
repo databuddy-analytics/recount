@@ -1,0 +1,3896 @@
+import { execFileSync } from "node:child_process";
+import type {
+	Recorder,
+	ReplayEvent,
+	ReplayPlayer,
+	TimelineEvent,
+} from "../src/index";
+import {
+	EventType,
+	IncrementalSource,
+	type SerializedElement,
+	type SerializedNode,
+} from "../src/events";
+import { expect, test, type Page } from "@playwright/test";
+import fixtures from "./rrweb.json" with { type: "json" };
+import { encodeRecount, parseRecount } from "../src/format";
+import vectors from "../format/vectors.json" with { type: "json" };
+
+declare global {
+	interface Window {
+		replayApp: typeof import("../src/index");
+		recountFormat: typeof import("../src/format");
+		checkoutRecorder: Recorder;
+		activityRecorder: Pick<Recorder, "stop">;
+		timeline: TimelineEvent[];
+		checkoutEvents: ReplayEvent[];
+		checkoutPlayer: ReplayPlayer;
+		inspectReplay: <T>(
+			name: keyof typeof fixtures.recordings,
+			offsets: number[],
+			read: (doc: Document) => T
+		) => T[];
+	}
+}
+
+let bundle: string;
+test.beforeAll(() => {
+	bundle = execFileSync(
+		"bun",
+		[
+			"-e",
+			`const entry = process.cwd() + "/consumer.js";
+			const result = await Bun.build({
+				entrypoints: [entry],
+				files: { [entry]: 'import * as replay from "@databuddy/replay"; import * as format from "@databuddy/replay/format"; window.replayApp = replay; window.recountFormat = format;' },
+				target: "browser", format: "iife", minify: true,
+			});
+			if (!result.success) throw new AggregateError(result.logs);
+			process.stdout.write(await result.outputs[0].text());`,
+		],
+		{ cwd: import.meta.dirname, encoding: "utf-8" }
+	);
+});
+
+test("the built reader and writer pass the interchange examples without dynamic code generation", async ({
+	page,
+}) => {
+	await page.setContent(
+		`<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`
+	);
+	await page.addScriptTag({ content: bundle });
+	const result = await page.evaluate(
+		({ accepted, rejected }) => {
+			const { parseRecount: read, encodeRecount: write } = window.recountFormat;
+			return {
+				events: accepted.map((file) => read(write(read(file))).events),
+				rejected: rejected.filter((file) => {
+					try {
+						read(file);
+						return false;
+					} catch (error) {
+						return (
+							error instanceof TypeError &&
+							error.message === "Invalid Recount document"
+						);
+					}
+				}).length,
+			};
+		},
+		{
+			accepted: [
+				...vectors.valid.map((example) => example.wire),
+				...vectors.timelines,
+			].map((document) => JSON.stringify(document)),
+			rejected: [...vectors.invalid, ...vectors.malformed].map((example) =>
+				JSON.stringify(example.wire)
+			),
+		}
+	);
+	expect(result.events).toEqual(
+		[...vectors.valid, ...vectors.timelines].map((example) => example.events)
+	);
+	expect(result.rejected).toBe(
+		vectors.invalid.length + vectors.malformed.length
+	);
+});
+
+async function loadApp(page: Page) {
+	await page.route("https://shop.example.test/**", (route) =>
+		route.fulfill({
+			contentType: "text/html",
+			body: "<!doctype html><html><body></body></html>",
+		})
+	);
+	await page.goto("https://shop.example.test/checkout?token=private-query");
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<main data-replay-unmask><label>Address<input></label><button>Save</button><p>Pending</p><section data-replay-block>private-order</section></main><div id="playback"></div>';
+	});
+	const requests: string[] = [];
+	await page.route(/^https?:/, (route) => {
+		requests.push(route.request().url());
+		return route.abort();
+	});
+	await page.addScriptTag({ content: bundle });
+	return requests;
+}
+
+test("an independent app records a checkout and replays it without the tracker or a backend", async ({
+	page,
+}) => {
+	const requests = await loadApp(page);
+	await page.evaluate(() => {
+		const state = document.querySelector("p");
+		if (!state) {
+			throw new Error("Missing checkout");
+		}
+		document.querySelector("button")?.addEventListener("click", () => {
+			state.textContent = "Saved";
+		});
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	await page.getByLabel("Address").fill("private-road");
+	await page.keyboard.press("Tab");
+	await page.getByRole("button", { name: "Save" }).click();
+	const events = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		return window.checkoutEvents;
+	});
+	expect(JSON.stringify(events)).not.toMatch(/private-(query|order|road)/);
+	const encoded = encodeRecount({ kind: "replay", events });
+	expect(parseRecount(encoded).events).toEqual(events);
+	await page.evaluate(async (file) => {
+		const recorded = window.replayApp.decodeReplay(file);
+		const root = document.getElementById("playback");
+		if (!root) {
+			throw new Error("Missing playback root");
+		}
+		window.checkoutPlayer = window.replayApp.createPlayer({
+			root,
+			events: await window.replayApp.readReplayFile(
+				await window.replayApp.writeReplayFile(recorded)
+			),
+		});
+	}, encoded);
+	const frame = page.frameLocator("#playback iframe");
+	await expect(frame.locator("p")).toHaveText("Pending");
+	await page.evaluate(() =>
+		window.checkoutPlayer.seek(window.checkoutPlayer.duration)
+	);
+	await expect(frame.locator("p")).toHaveText("Saved");
+	await expect(frame.locator("input")).toHaveValue("************");
+	await page.evaluate(() => window.checkoutPlayer.seek(0));
+	await expect(frame.locator("input")).toHaveValue("");
+	await page.evaluate(() => window.checkoutPlayer.destroy());
+	await expect(page.locator("#playback iframe")).toHaveCount(0);
+	await expect(page.locator("main p")).toHaveText("Saved");
+	expect(
+		await page.evaluate(() =>
+			["databuddy", "databuddyReplay", "databuddyConfig"].some(
+				(key) => key in window
+			)
+		)
+	).toBe(false);
+	expect(requests).toEqual([]);
+});
+
+test("an agent can find a clicked shadow button, seek past removal and rewind", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const host = document.createElement("article");
+		const root = host.attachShadow({ mode: "open" });
+		const button = document.createElement("button");
+		button.textContent = "Confirm";
+		root.append(button);
+		document.body.append(host);
+		const trace: ReplayEvent[] = [];
+		const rec = window.replayApp.record({
+			emit: (e) => trace.push({ ...e, timestamp: trace.length * 100 }),
+		});
+		button.click();
+		host.remove();
+		rec.stop();
+		const { readReplayFile, writeReplayFile, createPlayer, replayActions } =
+			window.replayApp;
+		const events = await readReplayFile(await writeReplayFile(trace));
+		const click = [...replayActions(events)].find(
+			(action) => action.kind === "click"
+		);
+		if (!click) {
+			throw new Error("Expected a click in the replay");
+		}
+		const player = createPlayer({ root: document.body, events });
+		const target = () => player.getNode(click.nodeId);
+		player.seek(click.offsetMs);
+		const first = target();
+		player.seek(player.duration);
+		const gone = target() === undefined;
+		player.seek(click.offsetMs);
+		const next = target();
+		player.destroy();
+		return {
+			name: first?.nodeName,
+			gone,
+			restored: next?.textContent,
+			replaced: next !== first,
+			cleared: target() === undefined,
+		};
+	});
+	expect(result).toEqual({
+		name: "BUTTON",
+		gone: true,
+		restored: "*******",
+		replaced: true,
+		cleared: true,
+	});
+});
+
+test("skipped markup leaves contiguous ids and list edits replay in sibling order", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const list = document.createElement("ol");
+		document.body.replaceChildren(list);
+		const row = (label: string) =>
+			`<li><!--start--><template>private-template</template><span>${label}</span><!--end--></li>`;
+		list.innerHTML = row("Item 9") + row("Item 10");
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			maskText: false,
+			emit: (e) => events.push(e),
+		});
+		list.firstElementChild?.remove();
+		list.insertAdjacentHTML("afterbegin", row("Item 7") + row("Item 8"));
+		recorder.stop();
+		const packed = window.replayApp.encodeReplay(events);
+		const restored = window.replayApp.decodeReplay(packed);
+		const snapshot = restored.find((e) => e.type === 2);
+		if (!snapshot) {
+			throw new Error("Missing document");
+		}
+		const ids: number[] = [];
+		function collect(node: SerializedNode) {
+			ids.push(node.id);
+			if ("childNodes" in node) {
+				node.childNodes.forEach(collect);
+			}
+		}
+		collect(snapshot.data.node);
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events: restored });
+		player.seek(player.duration);
+		const doc = root.querySelector("iframe")?.contentDocument;
+		const labels = Array.from(
+			doc?.querySelectorAll("li") ?? [],
+			(item) => item.textContent
+		);
+		player.destroy();
+		return {
+			labels,
+			contiguous: ids.every((id, i) => id === i + 1),
+			leaked: packed.includes("private-template"),
+		};
+	});
+	expect(result).toEqual({
+		labels: ["Item 7", "Item 8", "Item 10"],
+		contiguous: true,
+		leaked: false,
+	});
+});
+
+test("masked typing arrives before blur and stop drains each change once", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	await page.getByLabel("Address").pressSequentially("road");
+	await expect(page.getByLabel("Address")).toBeFocused();
+	expect(
+		await page.evaluate(() =>
+			window.checkoutEvents.flatMap((event) =>
+				event.type === 3 && event.data.source === 5 ? [event.data.text] : []
+			)
+		)
+	).toEqual(["*", "**", "***", "****"]);
+	const events = await page.evaluate(() => {
+		const status = document.querySelector("p");
+		if (!status) {
+			throw new Error("Missing status");
+		}
+		status.textContent = "Edited";
+		window.checkoutRecorder.stop();
+		window.checkoutRecorder.stop();
+		status.textContent = "After stop";
+		return window.checkoutEvents;
+	});
+	expect(
+		events.flatMap((event) =>
+			event.type === EventType.IncrementalSnapshot &&
+			event.data.source === IncrementalSource.Input
+				? [event.data.text]
+				: []
+		)
+	).toEqual(["*", "**", "***", "****"]);
+	expect(JSON.stringify(events)).toContain("Edited");
+	expect(JSON.stringify(events)).not.toMatch(/road|After stop/);
+});
+
+for (const mode of ["recordDOM", "record"] as const) {
+	test(`${mode} can capture only DOM changes and release the page on abort`, async ({
+		page,
+	}) => {
+		await loadApp(page);
+		const result = await page.evaluate(async (key) => {
+			const input = document.querySelector("input");
+			const button = document.querySelector("button");
+			if (!input || !button) {
+				throw new Error("Missing controls");
+			}
+			const setter = () =>
+				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")
+					?.set;
+			const original = setter();
+			const controller = new AbortController();
+			const events: ReplayEvent[] = [];
+			const options = {
+				signal: controller.signal,
+				emit: (event: ReplayEvent) => events.push(event),
+			};
+			const recorder =
+				key === "recordDOM"
+					? window.replayApp.recordDOM(options)
+					: window.replayApp.record({
+							...options,
+							recordPointer: false,
+							recordInputs: false,
+							recordStyles: false,
+							recordMedia: false,
+							recordSelection: false,
+							recordScroll: false,
+						});
+			const untouched = original === setter();
+			input.value = "sensitive";
+			input.dispatchEvent(new Event("change", { bubbles: true }));
+			button.click();
+			button.textContent = "Confirm";
+			await Promise.resolve();
+			recorder.snapshot();
+			controller.abort();
+			const count = events.length;
+			button.textContent = "After stop";
+			await Promise.resolve();
+			recorder.stop();
+			return { untouched, count, events };
+		}, mode);
+		expect(result.untouched).toBe(true);
+		expect(result.events).toHaveLength(result.count);
+		expect(
+			result.events.filter((e) => e.type === EventType.FullSnapshot)
+		).toHaveLength(2);
+		const changes = result.events.filter(
+			(e) => e.type === EventType.IncrementalSnapshot
+		);
+		expect(changes.map((e) => e.data.source)).toEqual([
+			IncrementalSource.Mutation,
+		]);
+		expect(JSON.stringify(changes)).toContain("Confirm");
+		expect(JSON.stringify(result.events)).not.toMatch(/After stop|sensitive/);
+	});
+}
+
+test("plays streamed nodes and a fresh snapshot without fetching recorded resources", async ({
+	page,
+}) => {
+	const requests = await loadApp(page);
+	const body: SerializedElement = {
+		type: 2,
+		id: 3,
+		tagName: "body",
+		attributes: {
+			style: "background-image:url(https://outside.test/tracking)",
+		},
+		childNodes: [
+			{
+				id: 4,
+				type: 2,
+				tagName: "p",
+				attributes: {},
+				childNodes: [{ id: 5, type: 3, textContent: "Coffee" }],
+			},
+			{
+				id: 6,
+				type: 2,
+				tagName: "img",
+				attributes: {
+					src: "https://outside.test/image",
+					onerror: "parent.document.body.remove()",
+				},
+				childNodes: [],
+			},
+		],
+	};
+	const html: SerializedElement = {
+		type: 2,
+		id: 2,
+		tagName: "html",
+		attributes: {},
+		childNodes: [body],
+	};
+	const initialEvents: ReplayEvent[] = [
+		{
+			type: 4,
+			timestamp: 0,
+			data: { href: "https://shop.test", width: 640, height: 480 },
+		},
+		{
+			type: 2,
+			timestamp: 0,
+			data: {
+				initialOffset: { left: 0, top: 0 },
+				node: { id: 1, type: 0, childNodes: [html] },
+			},
+		},
+		{
+			type: 3,
+			timestamp: 100,
+			data: {
+				source: 0,
+				attributes: [],
+				texts: [],
+				removes: [],
+				adds: [
+					{
+						parentId: 7,
+						nextId: null,
+						node: { type: 3, id: 8, textContent: "Tea" },
+					},
+					{
+						parentId: 3,
+						nextId: 4,
+						node: {
+							type: 2,
+							id: 7,
+							tagName: "p",
+							attributes: {},
+							childNodes: [],
+						},
+					},
+				],
+			},
+		},
+	];
+	const current = await page.evaluate(
+		(file) => {
+			const events = window.replayApp.decodeReplay(file);
+			const fresh: ReplayEvent[] = [];
+			window.replayApp.recordDOM({ emit: (e) => fresh.push(e) }).stop();
+			const root = document.getElementById("playback");
+			if (!root) {
+				throw new Error("Missing playback root");
+			}
+			const player = window.replayApp.createPlayer({
+				root,
+				events: events.slice(0, 2),
+			});
+			player.append(events.slice(2));
+			player.setSpeed(2);
+			player.play();
+			window.checkoutPlayer = player;
+			return window.replayApp.encodeReplay(fresh);
+		},
+		encodeRecount({ kind: "replay", events: initialEvents })
+	);
+	const items = page.frameLocator("#playback iframe").locator("p");
+	await expect(items).toHaveText(["Tea", "Coffee"]);
+	await page.evaluate(() => {
+		window.checkoutPlayer.pause();
+		window.checkoutPlayer.seek(0);
+	});
+	await expect(items).toHaveText(["Coffee"]);
+	await page.evaluate((fresh) => {
+		const player = window.checkoutPlayer;
+		player.append(window.replayApp.decodeReplay(fresh));
+		player.seek(player.duration);
+	}, current);
+	await expect(items).toHaveText(["Pending"]);
+	await page.evaluate(() => window.checkoutPlayer.destroy());
+	expect(requests).toEqual([]);
+});
+
+test("missing sibling anchors still restore descendants in either arrival order", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		window.replayApp.recordDOM({ emit: (e) => events.push(e) }).stop();
+		const initial = events.find((e) => e.type === 2);
+		if (!initial || !("childNodes" in initial.data.node)) {
+			throw new Error("Missing document");
+		}
+		const html = initial.data.node.childNodes.find((n) => n.type === 2);
+		const body = html?.childNodes.find(
+			(n) => n.type === 2 && n.tagName === "body"
+		);
+		if (!body) {
+			throw new Error("Missing body");
+		}
+		const root = document.createElement("div");
+		document.body.append(root);
+		const results = [];
+		for (const reverse of [false, true]) {
+			const player = window.replayApp.createPlayer({ root, events });
+			const mutation = {
+				type: 3,
+				timestamp: initial.timestamp + 1,
+				data: {
+					source: 0,
+					attributes: [],
+					texts: [],
+					removes: [],
+					adds: [
+						{
+							parentId: body.id,
+							nextId: 99,
+							node: { type: 2, tagName: "header", childNodes: [], id: 98 },
+						},
+						{
+							parentId: body.id,
+							nextId: 100,
+							node: { type: 2, tagName: "nav", childNodes: [], id: 99 },
+						},
+						{
+							parentId: body.id,
+							nextId: 999,
+							node: { type: 2, tagName: "article", childNodes: [], id: 100 },
+						},
+						{
+							parentId: 100,
+							nextId: null,
+							node: { type: 2, tagName: "strong", childNodes: [], id: 101 },
+						},
+						{
+							parentId: 101,
+							nextId: null,
+							node: { type: 3, textContent: "Tea", id: 102 },
+						},
+					],
+				},
+			} satisfies ReplayEvent;
+			if (reverse) {
+				mutation.data.adds.reverse();
+			}
+			player.append([mutation]);
+			player.seek(player.duration);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			results.push([
+				doc?.querySelector("article strong")?.textContent,
+				Array.from(
+					doc?.querySelectorAll("header,nav,article") ?? [],
+					(el) => el.localName
+				),
+			]);
+			player.destroy();
+		}
+		return results;
+	});
+	const expected = ["Tea", ["header", "nav", "article"]];
+	expect(result).toEqual([expected, expected]);
+});
+
+test("late edits play in timestamp order even across an appended snapshot", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		let timestamp = 0;
+		const rec = window.replayApp.recordDOM({
+			emit: (event) => events.push({ ...event, timestamp }),
+		});
+		const status = document.querySelector("p")?.firstChild;
+		if (!status) {
+			throw new Error("Missing status");
+		}
+		for (const value of ["Paid", "Packed", "Shipped"]) {
+			timestamp += 100;
+			status.nodeValue = value;
+			await Promise.resolve();
+		}
+		timestamp = 400;
+		rec.snapshot();
+		rec.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: events.filter((e) => e.timestamp !== 200).toReversed(),
+			skipInactive: true,
+		});
+		const read = () =>
+			document.querySelector("iframe")?.contentDocument?.querySelector("p")
+				?.textContent;
+		player.seek(250);
+		const states = [read()];
+		player.append(events.filter((e) => e.timestamp === 200));
+		states.push(read());
+		for (const at of [400, 350, 150, 0]) {
+			player.seek(at);
+			states.push(read());
+		}
+		player.seek(250);
+		player.append([
+			{
+				type: 4,
+				timestamp: -100,
+				data: { width: 640, height: 480, href: "/" },
+			},
+		]);
+		const shifted = { text: read(), time: player.currentTime };
+		player.destroy();
+		return { states, shifted };
+	});
+	expect(result.shifted).toEqual({ text: "Packed", time: 350 });
+	expect(result.states).toEqual([
+		"Paid",
+		"Packed",
+		"Shipped",
+		"Shipped",
+		"Paid",
+		"Pending",
+	]);
+});
+
+test("skipping idle time reports when it starts and stops and can be turned off during playback", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({ emit: (event) => events.push({ ...event, timestamp: 0 }) })
+			.stop();
+		const id = 1;
+		const move = (timestamp: number): ReplayEvent => ({
+			type: 3,
+			timestamp,
+			data: { source: 1, positions: [{ id, x: 10, y: 10, timeOffset: 0 }] },
+		});
+		const skips: boolean[] = [];
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: [...events, move(0), move(100_000)],
+			skipInactive: true,
+			onSkip: (skipping) => skips.push(skipping),
+		});
+		const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+		player.play(0);
+		await wait(300);
+		const skipped = player.currentTime;
+		player.setSkipInactive(false);
+		const turnedOff = player.currentTime;
+		await wait(300);
+		const normal = player.currentTime - turnedOff;
+		player.destroy();
+		return { skips, skipped: skipped > 2000, normal: normal < 1000 };
+	});
+	expect(result).toEqual({ skips: [true, false], skipped: true, normal: true });
+});
+
+test("the replayed page loads remote images only when the embedder's policy allows them", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.route("https://cdn.example.test/dot.png", (route) =>
+		route.fulfill({
+			contentType: "image/png",
+			body: Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+				"base64"
+			),
+		})
+	);
+	const loaded = await page.evaluate(async () => {
+		const main = document.querySelector("main");
+		if (!main) {
+			throw new Error("Missing main");
+		}
+		main.innerHTML = '<img src="https://cdn.example.test/dot.png">';
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({ emit: (event) => events.push({ ...event, timestamp: 0 }) })
+			.stop();
+		const results = [];
+		for (const contentSecurityPolicy of [
+			undefined,
+			"img-src data: https://cdn.example.test",
+		]) {
+			const root = document.createElement("div");
+			document.body.append(root);
+			const player = window.replayApp.createPlayer({
+				root,
+				events,
+				contentSecurityPolicy,
+			});
+			const image = root
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("img");
+			await new Promise((done) => setTimeout(done, 300));
+			results.push((image?.naturalWidth ?? 0) > 0);
+			player.destroy();
+			root.remove();
+		}
+		return results;
+	});
+	expect(loaded).toEqual([false, true]);
+});
+
+test("document modes keep the original box sizes in the page and its frames", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(() => {
+		const field = '<input style="width:120px;padding:10px;border:2px solid">';
+		document.body.innerHTML = `${field}<iframe></iframe>`;
+		const inner = document.querySelector("iframe")?.contentDocument;
+		if (!inner) {
+			throw new Error("Missing inner document");
+		}
+		inner.open();
+		inner.write(field);
+		inner.close();
+		document.doctype?.remove();
+		const measure = (doc?: Document | null) => [
+			doc?.compatMode,
+			doc?.querySelector("input")?.offsetWidth,
+		];
+		const original = [measure(document), measure(inner)];
+		const events: ReplayEvent[] = [];
+		const { record, createPlayer, decodeReplay, encodeReplay } =
+			window.replayApp;
+		record({ emit: (e) => events.push(e), recordIframes: true }).stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = createPlayer({
+			root,
+			events: decodeReplay(encodeReplay(events)),
+		});
+		player.seek(player.duration);
+		const doc = root.querySelector("iframe")?.contentDocument;
+		const replay = [
+			measure(doc),
+			measure(doc?.querySelector("iframe")?.contentDocument),
+		];
+		player.destroy();
+		return { original, replay };
+	});
+	expect(states.original).toEqual([
+		["CSS1Compat", 144],
+		["BackCompat", 120],
+	]);
+	expect(states.replay).toEqual(states.original);
+});
+
+test("pausing and finishing freeze CSS animations without starting authored pauses", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent =
+			"@keyframes fade{to{opacity:0}} p,button,em{animation:fade 10s infinite} button{animation-play-state:paused} em{animation-play-state:running!important}";
+		document.head.append(style);
+		const badge = document.createElement("aside");
+		document.body.append(badge);
+		badge
+			.attachShadow({ mode: "open" })
+			.append(style.cloneNode(true), document.createElement("p"));
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		document.body.append(document.createElement("em"));
+		recorder.stop();
+		for (const e of events) {
+			e.timestamp = e.type === 3 ? 100 : 0;
+		}
+		const { promise: finished, resolve: done } = Promise.withResolvers<void>();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+			onFinish: () => done(),
+		});
+		const doc = document.querySelector("iframe")?.contentDocument;
+		function read() {
+			const shadow = doc?.querySelector("aside")?.shadowRoot;
+			return [
+				doc?.querySelector("p"),
+				doc?.querySelector("button"),
+				doc?.querySelector("em"),
+				shadow?.querySelector("p"),
+			].map((el) => el?.getAnimations()[0]?.playState);
+		}
+		player.seek(100);
+		const result = [read()];
+		player.play(100);
+		result.push(read());
+		player.pause();
+		result.push(read());
+		player.play(100);
+		await finished;
+		result.push(read());
+		player.destroy();
+		return result;
+	});
+	const paused = ["paused", "paused", "paused", "paused"];
+	expect(states).toEqual([
+		paused,
+		["running", "paused", "running", "running"],
+		paused,
+		paused,
+	]);
+});
+
+test("rewinding through idle time preserves the page until an edit is crossed", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (e) => events.push(e),
+		});
+		const label = document.querySelector("p");
+		if (!label) {
+			throw new Error("Missing status");
+		}
+		label.textContent = "Shipped";
+		recorder.stop();
+		for (const event of events) {
+			event.timestamp = event.type === 3 ? 2000 : 0;
+		}
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+			skipInactive: true,
+		});
+		player.append([
+			{
+				type: 3,
+				timestamp: 30_000,
+				data: { source: 4, width: 480, height: 640 },
+			},
+		]);
+		const status = () =>
+			document.querySelector("iframe")?.contentDocument?.querySelector("p");
+		player.seek(9000);
+		const shipped = status();
+		player.seek(3000);
+		player.seek(2000);
+		const same = shipped === status();
+		const current = status()?.textContent;
+		player.seek(1999);
+		const previous = status()?.textContent;
+		player.seek(player.duration);
+		const width = document.querySelector("iframe")?.width;
+		player.destroy();
+		return { same, current, previous, width };
+	});
+	expect(result).toEqual({
+		same: true,
+		current: "Shipped",
+		previous: "Pending",
+		width: "480",
+	});
+});
+
+test("snapshots preserve form masking, shadow text and independent style changes", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const main = document.querySelector("main");
+		if (!main) {
+			throw new Error("Missing checkout");
+		}
+		main.innerHTML =
+			'<textarea>private-note</textarea><select><option>Small</option><option selected>Large</option></select><video></video><div style="color:red;--old:1"></div><div style="padding:3px"></div><article></article><iframe></iframe>';
+		const [a, b] = main.querySelectorAll("div");
+		const shadow = main
+			.querySelector("article")
+			?.attachShadow({ mode: "open" });
+		if (!a || !b || !shadow) {
+			throw new Error("Missing widgets");
+		}
+		shadow.innerHTML =
+			"<span>In stock</span><span contenteditable>private-name</span>";
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		a.style.cssText = "color: blue !important; --new: 2";
+		b.style.cssText = "padding: 3px; --image: url(/item.png?private-code)";
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.body.querySelector<HTMLIFrameElement>(
+			":scope > div:last-child > iframe"
+		)?.contentDocument;
+		const [first, second] =
+			doc?.querySelectorAll<HTMLDivElement>("main div") ?? [];
+		if (!(first && second)) {
+			throw new Error("Missing replayed widgets");
+		}
+		const snapshot = {
+			textarea: doc?.querySelector("textarea")?.value,
+			choice: doc?.querySelector("select")?.selectedIndex,
+			muted: doc?.querySelector("video")?.muted,
+			shadow: doc?.querySelector("article")?.shadowRoot?.textContent,
+			color: first.style.color,
+			priority: first.style.getPropertyPriority("color"),
+			old: first.style.getPropertyValue("--old"),
+			added: first.style.getPropertyValue("--new").trim(),
+			padding: second.style.padding,
+			image: second.style.getPropertyValue("--image"),
+			blocked: events.filter(
+				(e) => e.type === 3 && e.data.source === 0 && e.data.isAttachIframe
+			).length,
+			leaked: JSON.stringify(events).includes("private-"),
+		};
+		player.destroy();
+		return snapshot;
+	});
+	expect(result).toEqual({
+		textarea: "************",
+		choice: -1,
+		muted: true,
+		shadow: "In stock************",
+		color: "blue",
+		priority: "important",
+		old: "",
+		added: "2",
+		padding: "3px",
+		image: expect.stringContaining("item.png"),
+		blocked: 0,
+		leaked: false,
+	});
+});
+
+test("rr-mask protects public text through edits, shadow roots and class changes", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const host = document.createElement("div");
+		host.className = "item\trr-mask";
+		host.innerHTML =
+			'<b data-replay-unmask>private-name</b><meter value="675823" max="900000"></meter>';
+		document.querySelector("main")?.append(host);
+		const root = host.attachShadow({ mode: "open" });
+		root.innerHTML = "<span data-replay-unmask>private-code</span>";
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			maskText: false,
+			emit: (e) => events.push(e),
+		});
+		root.textContent = "private-edit";
+		host.querySelector("meter")?.setAttribute("value", "783416");
+		host.classList.add("busy");
+		await Promise.resolve();
+		host.classList.remove("rr-mask");
+		root.textContent = "Published";
+		host.textContent = "Public";
+		await Promise.resolve();
+		host.className = "rr-mask";
+		root.textContent = "private-final";
+		recorder.stop();
+		return {
+			file: JSON.stringify(events),
+			snapshots: events.filter((e) => e.type === 2).length,
+		};
+	});
+	expect(result.file).not.toMatch(/private-|675823|783416/);
+	expect(result.file).toContain("Published");
+	expect(result.file).toContain("*************");
+	expect(result.snapshots).toBe(3);
+});
+
+test("display masking covers snapshots, inserted elements and attribute changes", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(() => {
+		document.body.innerHTML =
+			'<meter value="675823"></meter><svg><use href="#empty"></use></svg>';
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			maskDisplayValues: true,
+			maskText: false,
+			emit: (event) => events.push(event),
+		});
+		document.querySelector("meter")?.setAttribute("value", "783416");
+		document.querySelector("use")?.setAttribute("href", "#private-icon");
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			'<li value="876543">New</li>'
+		);
+		recorder.stop();
+		return events;
+	});
+	const data = JSON.stringify(events.map((event) => event.data));
+	expect(data).not.toMatch(/675823|783416|876543|private-icon/);
+	expect(data.match(/"value":"\*{6}"/g)).toHaveLength(3);
+	expect(data).toContain("#empty");
+	expect(data).toContain("New");
+});
+
+test("change-only input records the final masked length on change and when hidden", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			recordInputs: "change",
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	const field = page.getByLabel("Address");
+	await field.pressSequentially("road");
+	await field.blur();
+	await field.pressSequentially("way");
+	const events = await page.evaluate(() => {
+		Object.defineProperty(document, "visibilityState", { value: "hidden" });
+		document.dispatchEvent(new Event("visibilitychange"));
+		window.checkoutRecorder.stop();
+		return window.checkoutEvents;
+	});
+	expect(
+		events.flatMap((event) =>
+			event.type === EventType.IncrementalSnapshot &&
+			event.data.source === IncrementalSource.Input
+				? [event.data.text]
+				: []
+		)
+	).toEqual(["****", "*******"]);
+	expect(JSON.stringify(events)).not.toContain("road");
+});
+
+test("numeric displays and SVG references update without exposing form values or link fragments", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const results = await page.evaluate(() =>
+		[true, false].map((recordInputs) => {
+			document.body.innerHTML =
+				'<progress value="0.25"></progress><meter value="0.1"></meter><ol><li value="4"></li></ol><input value="813739"><svg><use href="#empty"></use></svg><a href="#private-start">Go</a>';
+			const events: ReplayEvent[] = [];
+			const { record, createPlayer, encodeReplay, decodeReplay } =
+				window.replayApp;
+			const recorder = record({ recordInputs, emit: (e) => events.push(e) });
+			document.querySelector("progress")?.setAttribute("value", "0.75");
+			document.querySelector("meter")?.setAttribute("value", "0.4");
+			document.querySelector("li")?.setAttribute("value", "7");
+			document.querySelector("use")?.setAttribute("href", "#full");
+			document.querySelector("input")?.setAttribute("value", "921374");
+			document.querySelector("a")?.setAttribute("href", "#private-end");
+			recorder.stop();
+			for (const e of events) {
+				e.timestamp = e.type === 3 ? 100 : 0;
+			}
+			const file = encodeReplay(events);
+			const player = createPlayer({
+				root: document.body,
+				events: decodeReplay(file),
+			});
+			const doc = document.querySelector("iframe")?.contentDocument;
+			const read = () => [
+				doc?.querySelector("progress")?.value,
+				doc?.querySelector("meter")?.value,
+				doc?.querySelector("li")?.value,
+				doc?.querySelector("use")?.getAttribute("href"),
+			];
+			const initial = read();
+			player.seek(100);
+			const last = read();
+			player.destroy();
+			return { initial, last, leak: /813739|921374|private-/.test(file) };
+		})
+	);
+	for (const result of results) {
+		expect(result).toEqual({
+			initial: [0.25, 0.1, 4, "#empty"],
+			last: [0.75, 0.4, 7, "#full"],
+			leak: false,
+		});
+	}
+});
+
+test("private text wins over public labels during capture, edits and replay", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		document.body.innerHTML =
+			'<main data-replay-unmask><svg><title>secret</title></svg><div contenteditable><b data-replay-unmask>secret</b></div><span contenteditable="false">Available</span></main><p>🍒\u00A0abc</p>';
+		const field = document.querySelector("b");
+		if (!field?.firstChild) {
+			throw new Error("Missing editable text");
+		}
+		const events: ReplayEvent[] = [];
+		const { record, createPlayer, encodeReplay, decodeReplay } =
+			window.replayApp;
+		const recorder = record({ emit: (event) => events.push(event) });
+		field.firstChild.nodeValue = "secret42";
+		recorder.stop();
+		const file = encodeReplay(events);
+		const player = createPlayer({
+			root: document.body,
+			events: decodeReplay(file),
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const state = {
+			leaked: file.includes("secret"),
+			title: doc?.querySelector("title")?.textContent,
+			field: doc?.querySelector("b")?.textContent,
+			label: doc?.querySelector("span")?.textContent,
+			text: doc?.querySelector("p")?.textContent,
+		};
+		player.destroy();
+		return state;
+	});
+	expect(result).toEqual({
+		leaked: false,
+		title: "******",
+		field: "********",
+		label: "Available",
+		text: "**\u00A0***",
+	});
+});
+
+test("media snapshots remember current controls only when enabled", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(() => {
+		const audio = document.createElement("audio");
+		document.body.append(audio);
+		audio.currentTime = 8;
+		audio.playbackRate = 1.5;
+		audio.volume = 0.5;
+		return [true, false].map((recordMedia) => {
+			const events: ReplayEvent[] = [];
+			window.replayApp
+				.record({ recordMedia, emit: (e) => events.push(e) })
+				.stop();
+			const player = window.replayApp.createPlayer({
+				root: document.body,
+				events,
+			});
+			const copy = document
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("audio");
+			const result = [
+				copy?.currentTime,
+				copy?.playbackRate,
+				copy?.volume,
+				copy?.muted,
+			];
+			player.destroy();
+			return result;
+		});
+	});
+	expect(states).toEqual([
+		[8, 1.5, 0.5, true],
+		[0, 1, 1, true],
+	]);
+});
+
+test("invalid imported media settings do not swallow later content", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const state = await page.evaluate(() => {
+		const audio = document.createElement("audio");
+		document.body.prepend(audio);
+		const events: ReplayEvent[] = [];
+		window.replayApp.recordDOM({ emit: (e) => events.push(e) }).stop();
+		const initial = events.find((e) => e.type === 2);
+		function corruptMedia(node: SerializedNode) {
+			if (node.type === 2 && node.tagName === "audio") {
+				node.attributes = { rr_mediaVolume: 2, rr_mediaPlaybackRate: 999 };
+			}
+			if ("childNodes" in node) {
+				node.childNodes.forEach(corruptMedia);
+			}
+		}
+		if (!initial) {
+			throw new Error("Missing recording");
+		}
+		corruptMedia(initial.data.node);
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const result = [
+			doc?.querySelector("audio")?.volume,
+			doc?.querySelector("p")?.textContent,
+		];
+		player.destroy();
+		return result;
+	});
+	expect(state).toEqual([1, "Pending"]);
+});
+
+test("field names cannot hide a form's attributes during capture", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const form = document.createElement("form");
+		form.className = "pending";
+		form.innerHTML =
+			'<input name="getAttribute" value="private-road"><input name="getAttributeNames"><input name="hasAttributes">';
+		document.body.append(form);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		form.className = "rr-block";
+		form.className = "submitted";
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const copy = document
+			.querySelector("iframe")
+			?.contentDocument?.querySelector("form");
+		const state = {
+			className: copy?.className,
+			snapshots: events.filter((e) => e.type === 2).length,
+			value: copy?.querySelector("input")?.value,
+			leaked: JSON.stringify(events).includes("private-road"),
+		};
+		player.destroy();
+		return state;
+	});
+	expect(result).toEqual({
+		className: "submitted",
+		snapshots: 1,
+		value: "************",
+		leaked: false,
+	});
+});
+
+test("identical attributes cost no events and removing an inline style removes its attribute", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const field = document.querySelector("p");
+		if (!field) {
+			throw new Error("Missing checkout");
+		}
+		field.style.color = "red";
+		field.className = "loading";
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (e) => events.push(e),
+		});
+		const before = events.length;
+		field.className = "finished";
+		field.className = "loading";
+		field.setAttribute("style", field.style.cssText);
+		await Promise.resolve();
+		const unchanged = events.length - before;
+		field.removeAttribute("style");
+		field.title = "Sent";
+		field.setAttribute("__proto__", "present");
+		field.className = "loading";
+		document.querySelector("section")?.setAttribute("class", "private-section");
+		document.querySelector("button")?.setAttribute("class", "ready");
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const state = document
+			.querySelector("iframe")
+			?.contentDocument?.querySelector("p");
+		const attrs = [
+			state?.hasAttribute("style"),
+			state?.className,
+			state?.title,
+			state?.getAttribute("__proto__"),
+			state?.ownerDocument.querySelector("button")?.className,
+		];
+		player.destroy();
+		return {
+			unchanged,
+			attrs,
+			leaked: JSON.stringify(events).includes("private-section"),
+		};
+	});
+	expect(result).toEqual({
+		unchanged: 0,
+		attrs: [false, "loading", "****", "present", "ready"],
+		leaked: false,
+	});
+});
+
+test("class churn only replaces the snapshot when blocking actually changes", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const snapshots = await page.evaluate(async () => {
+		const product = document.querySelector("p");
+		if (!product) {
+			throw new Error("Missing product");
+		}
+		const frames: string[] = [];
+		const recorder = window.replayApp.record({
+			emit(event) {
+				if (event.type === 2) {
+					frames.push(JSON.stringify(event.data.node));
+				}
+			},
+		});
+		product.className = "row\trr-block active";
+		product.textContent = "private-order-number";
+		await Promise.resolve();
+		product.className = "busy rr-block";
+		await Promise.resolve();
+		product.className = "busy-rr-block";
+		product.textContent = "Arrived";
+		recorder.stop();
+		return frames;
+	});
+	expect(snapshots).toHaveLength(3);
+	expect(snapshots[0]).toContain("Pending");
+	expect(snapshots[1]).not.toContain("private-order-number");
+	expect(snapshots[2]).toContain("Arrived");
+});
+
+test("nested imports and late stylesheets replay offline in documents and shadows", async ({
+	page,
+}) => {
+	const requests = await loadApp(page);
+	const files = new Map([
+		[
+			"/css/cart.css",
+			'@import "sizes.css?private-import" screen; @import "print.css" print; p { color:green }',
+		],
+		[
+			"/css/sizes.css",
+			"p { padding:11px; --icon:url(images/cart.png?private-icon) }",
+		],
+		["/css/print.css", "p { padding:30px }"],
+	]);
+	await page.route("https://shop.example.test/css/**", (route) =>
+		route.fulfill({
+			contentType: "text/css",
+			body: files.get(new URL(route.request().url()).pathname) ?? "",
+		})
+	);
+	const result = await page.evaluate(async () => {
+		const host = document.createElement("aside");
+		document.body.append(host);
+		const shadow = host.attachShadow({ mode: "open" });
+		shadow.innerHTML = "<p>Summary</p>";
+		const initial = document.createElement("style");
+		initial.textContent = '@import "/css/cart.css?private-sheet";';
+		const loaded = new Promise<void>((resolve) => {
+			initial.onload = () => resolve();
+		});
+		document.head.append(initial);
+		await loaded;
+		const events: ReplayEvent[] = [];
+		const { record, createPlayer, encodeReplay, decodeReplay } =
+			window.replayApp;
+		const rec = record({ emit: (e) => events.push(e) });
+		const link = document.createElement("link");
+		link.rel = "stylesheet";
+		link.href = "/css/cart.css?private-late";
+		const ready = new Promise<void>((resolve) => {
+			link.onload = () => resolve();
+		});
+		shadow.append(link);
+		await ready;
+		rec.stop();
+		const file = encodeReplay(events);
+		const player = createPlayer({
+			root: document.body,
+			events: decodeReplay(file),
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const styles = [
+			doc?.querySelector("p"),
+			doc?.querySelector("aside")?.shadowRoot?.querySelector("p"),
+		].map((p) => {
+			const style = p && doc?.defaultView?.getComputedStyle(p);
+			return [
+				style?.paddingTop,
+				style?.color,
+				style?.getPropertyValue("--icon"),
+			];
+		});
+		player.destroy();
+		return { leaks: file.includes("private-"), styles };
+	});
+	expect(requests).toEqual([]);
+	expect(result.leaks).toBe(false);
+	for (const style of result.styles) {
+		expect(style).toEqual([
+			"11px",
+			"rgb(0, 128, 0)",
+			expect.stringContaining("https://shop.example.test/css/images/cart.png"),
+		]);
+	}
+});
+
+async function replayStyles(page: Page, ...batches: ReplayEvent[][]) {
+	return page.evaluate(
+		(recordings) =>
+			Promise.all(
+				recordings.map(async (file) => {
+					const batch = window.replayApp.decodeReplay(file);
+					const root = document.createElement("div");
+					document.body.append(root);
+					const player = window.replayApp.createPlayer({
+						root,
+						events: await window.replayApp.readReplayFile(
+							await window.replayApp.writeReplayFile(batch)
+						),
+					});
+					player.seek(player.duration);
+					const frame = root.querySelector("iframe");
+					const node = frame?.contentDocument?.querySelector("p");
+					if (!node || !frame?.contentWindow) {
+						throw new Error("Missing replay");
+					}
+					const css = frame.contentWindow.getComputedStyle(node);
+					const state = [
+						css.color,
+						css.paddingTop,
+						css.marginTop,
+						css.fontSize,
+						css.lineHeight,
+					];
+					player.destroy();
+					root.remove();
+					return state;
+				})
+			),
+		batches.map((events) => encodeRecount({ kind: "replay", events }))
+	);
+}
+
+test("later style text replaces rules captured without a text node", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const batches = await page.evaluate(() => {
+		const style = document.createElement("style");
+		document.head.append(style);
+		style.sheet?.insertRule("p{color:red}");
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (e) => events.push(e),
+		});
+		const initial = [...events];
+		style.textContent = "p{color:blue}";
+		recorder.stop();
+		return [initial, events];
+	});
+	const states = await replayStyles(page, ...batches);
+	expect(states.map(([color]) => color)).toEqual([
+		"rgb(255, 0, 0)",
+		"rgb(0, 0, 255)",
+	]);
+});
+
+test("CSSOM edits keep rule order, masking and the final state across files and snapshots", async ({
+	page,
+}) => {
+	const requests = await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent = "p{padding:3px} p{color:red} p{margin:6px}";
+		document.head.append(style);
+		const sheet = style.sheet;
+		if (!sheet) {
+			throw new Error("Missing stylesheet");
+		}
+		sheet.insertRule("p{border-width:2px}", 0);
+		sheet.insertRule("p{line-height:26px}", 1);
+		const rule = sheet.cssRules[3];
+		if (!(rule instanceof CSSStyleRule)) {
+			throw new Error("Missing rule");
+		}
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		const startup = [...events];
+		rule.style.setProperty("color", "blue");
+		await Promise.resolve();
+		rule.style.setProperty("color", "green", "important");
+		rule.style.setProperty(
+			"--image",
+			"url('https://shop.example.test/a.png?private-query')"
+		);
+		await Promise.resolve();
+		const first = [...events];
+		recorder.snapshot();
+		const refreshed = events.slice(first.length);
+		rule.style.removeProperty("color");
+		rule.style.setProperty("color", "purple");
+		const adopted = new CSSStyleSheet();
+		adopted.replaceSync("p{font-size:21px}");
+		document.adoptedStyleSheets = [adopted];
+		recorder.stop();
+		const afterStop = events.length;
+		await Promise.resolve();
+		const patch = first.findLast((e) => e.type === 3 && e.data.source === 8);
+		return {
+			delta:
+				patch?.type === 3 &&
+				patch.data.source === 8 &&
+				patch.data.adds?.length === 1 &&
+				!patch.data.replaceSync,
+			leaked: JSON.stringify(events).includes("private-query"),
+			stable: afterStop === events.length,
+			batches: [startup, first, refreshed, events],
+		};
+	});
+	expect(result.delta).toBe(true);
+	expect(result.leaked).toBe(false);
+	expect(result.stable).toBe(true);
+	const [startup, first, fresh, final] = await replayStyles(
+		page,
+		...result.batches
+	);
+	expect(startup?.[4]).toBe("26px");
+	expect(first?.slice(0, 3)).toEqual(["rgb(0, 128, 0)", "3px", "6px"]);
+	expect(fresh).toEqual(first);
+	expect(final?.slice(0, 4)).toEqual([
+		"rgb(128, 0, 128)",
+		"3px",
+		"6px",
+		"21px",
+	]);
+	expect(requests).toEqual([]);
+});
+
+test("split HTML and SVG styles keep their live rules through a new snapshot", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const batches = await page.evaluate(async () => {
+		const html = document.createElement("style");
+		html.append("p{padding:2px}", "p{margin:3px}");
+		document.head.append(html);
+		const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+		const style = document.createElementNS(
+			"http://www.w3.org/2000/svg",
+			"style"
+		);
+		style.textContent = "p{font-size:12px}";
+		svg.append(style);
+		document.body.append(svg);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		if (!html.sheet || !style.sheet || !html.lastChild) {
+			throw new Error("Missing stylesheets");
+		}
+		html.sheet.insertRule("p{color:red}", 0);
+		style.sheet.insertRule("p{line-height:22px}", 0);
+		const before = events.splice(0);
+		recorder.snapshot();
+		const fresh = [...events];
+		const padding = html.sheet.cssRules[1];
+		const size = style.sheet.cssRules[1];
+		if (!(padding instanceof CSSStyleRule) || !(size instanceof CSSStyleRule)) {
+			throw new Error("Missing rules");
+		}
+		padding.style.setProperty("padding", "5px");
+		size.style.setProperty("font-size", "15px");
+		await Promise.resolve();
+		const updated = [...events];
+		html.lastChild.nodeValue = "p{margin:9px;color:green}";
+		style.append("p{line-height:26px}");
+		recorder.stop();
+		return [before, fresh, updated, events];
+	});
+	const states = await replayStyles(page, ...batches);
+	expect(states[0]).toEqual(["rgb(255, 0, 0)", "2px", "3px", "12px", "22px"]);
+	expect(states[1]).toEqual(states[0]);
+	expect(states[2]).toEqual(["rgb(255, 0, 0)", "5px", "3px", "15px", "22px"]);
+	expect(states[3]).toEqual(["rgb(0, 128, 0)", "2px", "9px", "12px", "26px"]);
+});
+
+test("abort discards pending stylesheet edits and adoptions", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const afterAbort = await page.evaluate(async () => {
+		const controller = new AbortController();
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync("p{color:red}");
+		const events: ReplayEvent[] = [];
+		window.replayApp.record({
+			emit: (e) => events.push(e),
+			signal: controller.signal,
+		});
+		const count = events.length;
+		document.adoptedStyleSheets = [sheet];
+		sheet.replaceSync("p{color:green}");
+		controller.abort();
+		await Promise.resolve();
+		return events.length - count;
+	});
+	expect(afterAbort).toBe(0);
+});
+
+test("reusing a shared sheet sends one definition and keeps every copy current", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync("span { color: red }");
+		for (let i = 0; i < 10; i++) {
+			const host = document.createElement("article");
+			const root = host.attachShadow({ mode: "open" });
+			root.innerHTML = "<span>Ready</span>";
+			root.adoptedStyleSheets = [sheet];
+			document.body.append(host);
+		}
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		const first = document.querySelector("article");
+		if (!first) {
+			throw new Error("Missing component");
+		}
+		document.body.append(first);
+		sheet.insertRule("span { padding: 9px }", 1);
+		recorder.stop();
+		const saved = await window.replayApp.writeReplayFile(events);
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: await window.replayApp.readReplayFile(saved),
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const styles = Array.from(
+			doc?.querySelectorAll("article") ?? [],
+			(host) => {
+				const span = host.shadowRoot?.querySelector("span");
+				const style = span && doc?.defaultView?.getComputedStyle(span);
+				return [style?.color, style?.paddingTop];
+			}
+		);
+		player.destroy();
+		const definitions = events.flatMap((e) =>
+			e.type === 3 && e.data.source === 15 ? (e.data.styles ?? []) : []
+		);
+		return { styles, definitions: definitions.length };
+	});
+	expect(result.styles).toEqual(
+		Array.from({ length: 10 }, () => ["rgb(255, 0, 0)", "9px"])
+	);
+	expect(result.definitions).toBe(1);
+});
+
+test("a detached shadow host gets the latest shared stylesheet when reattached", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync("span { color: red }");
+		function badge() {
+			const host = document.createElement("article");
+			const root = host.attachShadow({ mode: "open" });
+			root.innerHTML = "<span>Ready</span>";
+			root.adoptedStyleSheets = [sheet];
+			document.body.append(host);
+			return host;
+		}
+		const first = badge();
+		const second = badge();
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		first.remove();
+		second.remove();
+		await Promise.resolve();
+		sheet.replaceSync("span { color: red } span { color: blue }");
+		await Promise.resolve();
+		document.body.append(first);
+		await Promise.resolve();
+		const playerRoot = document.createElement("div");
+		sheet.insertRule("span { padding: 7px }");
+		recorder.stop();
+		document.body.append(playerRoot);
+		const player = window.replayApp.createPlayer({ root: playerRoot, events });
+		player.seek(player.duration);
+		const frame = playerRoot.querySelector("iframe");
+		const span = frame?.contentDocument
+			?.querySelector("article")
+			?.shadowRoot?.querySelector("span");
+		if (!span) {
+			throw new Error("Missing reattached badge");
+		}
+		const style = frame?.contentWindow?.getComputedStyle(span);
+		const state = { color: style?.color, padding: style?.paddingTop };
+		player.destroy();
+		return state;
+	});
+	expect(result).toEqual({ color: "rgb(0, 0, 255)", padding: "7px" });
+});
+
+for (const { scale, expected } of [
+	{ scale: "none", expected: [64, 119] },
+	{ scale: "scale(0.5, 2)", expected: [44.5, 188] },
+]) {
+	test(`pointer coordinates include nested frame borders and transforms (${scale})`, async ({
+		page,
+	}) => {
+		await loadApp(page);
+		const position = await page.evaluate((transform) => {
+			function embed(doc: Document) {
+				const frame = doc.createElement("iframe");
+				frame.style.cssText =
+					"position:absolute;left:25px;top:50px;border:2px solid";
+				doc.body.append(frame);
+				if (!frame.contentDocument) {
+					throw new Error("Missing test frame");
+				}
+				return frame.contentDocument;
+			}
+			const parent = embed(document);
+			const outer = document.querySelector("iframe");
+			if (!outer) {
+				throw new Error("Missing outer frame");
+			}
+			outer.style.transformOrigin = "0 0";
+			outer.style.transform = transform;
+			const nested = embed(parent);
+			const view = nested.defaultView;
+			if (!view) {
+				throw new Error("Missing inner window");
+			}
+			const events: ReplayEvent[] = [];
+			const recorder = window.replayApp.record({
+				recordIframes: true,
+				emit: (e) => events.push(e),
+			});
+			nested.body.dispatchEvent(
+				new view.MouseEvent("click", {
+					bubbles: true,
+					clientX: 10,
+					clientY: 15,
+				})
+			);
+			recorder.stop();
+			const root = embed(document).body;
+			const player = window.replayApp.createPlayer({ root, events });
+			player.seek(player.duration);
+			const pointer = root.querySelector<HTMLElement>("iframe + div");
+			const frame = root.querySelector("iframe")?.getBoundingClientRect();
+			const dot = pointer?.getBoundingClientRect();
+			if (!frame || !dot) {
+				throw new Error("Missing replay pointer");
+			}
+			const coordinates = [
+				dot.left + dot.width / 2 - frame.left,
+				dot.top + dot.height / 2 - frame.top,
+			];
+			player.destroy();
+			return coordinates;
+		}, scale);
+		expect(position).toEqual(expected);
+	});
+}
+
+test("cursor and scroll follow playback time across edits, seeks, and idle gaps", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const positions = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		const pane = document.createElement("section");
+		pane.style.cssText = "height:50px;overflow:auto";
+		pane.innerHTML = '<div style="height:2000px"></div>';
+		document.body.append(pane);
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		pane.dispatchEvent(new Event("scroll"));
+		recorder.stop();
+		const scroll = events.findLast(
+			(event) => event.type === 3 && event.data.source === 3
+		);
+		if (scroll?.type !== 3 || scroll.data.source !== 3) {
+			throw new Error("Missing scroll target");
+		}
+		const id = scroll.data.id;
+		const move = (
+			timestamp: number,
+			x: number,
+			timeOffset = 0
+		): ReplayEvent => ({
+			type: 3,
+			timestamp,
+			data: { source: 1, positions: [{ id, x, y: 20, timeOffset }] },
+		});
+		const track: ReplayEvent[] = [
+			...events.map((event) => ({ ...event, timestamp: 0 })),
+			move(0, 10),
+			{
+				type: 3,
+				timestamp: 15,
+				data: {
+					source: 0,
+					texts: [],
+					attributes: [{ id, attributes: { class: "moving" } }],
+					adds: [],
+					removes: [],
+				},
+			},
+			move(65, 110, -15),
+			{ type: 3, timestamp: 100, data: { source: 3, id, x: 0, y: 200 } },
+			move(2000, 510),
+			{
+				type: 3,
+				timestamp: 2025,
+				data: { source: 2, type: 2, id, x: 520, y: 20 },
+			},
+			move(2050, 710),
+		];
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: await window.replayApp.readReplayFile(
+				await window.replayApp.writeReplayFile(track)
+			),
+		});
+		const frame = document.querySelector("iframe");
+		const dot = frame?.nextElementSibling;
+		if (!frame || !dot) {
+			throw new Error("Missing player");
+		}
+		const results = [
+			0, 25, 35, 25, 50, 75, 100, 700, 2000, 2015, 2025, 2030, 2050,
+		].map((t) => {
+			player.seek(t);
+			const bounds = dot.getBoundingClientRect();
+			const pointerX = Math.round(
+				bounds.left + bounds.width / 2 - frame.getBoundingClientRect().left
+			);
+			return [
+				pointerX,
+				frame.contentDocument?.querySelector("body > section")?.scrollTop,
+			];
+		});
+		player.destroy();
+		return results;
+	});
+	expect(positions).toEqual([
+		[10, 0],
+		[60, 50],
+		[80, 70],
+		[60, 50],
+		[110, 100],
+		[110, 150],
+		[110, 200],
+		[110, 200],
+		[510, 200],
+		[510, 200],
+		[520, 200],
+		[520, 200],
+		[710, 200],
+	]);
+});
+
+test("lone scrolls glide in and land on the recorded offset at the recorded time", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const offsets = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		const panes = ["first", "second"].map((name) => {
+			const pane = document.createElement("section");
+			pane.className = name;
+			pane.style.cssText = "height:50px;overflow:auto";
+			pane.innerHTML = '<div style="height:2000px"></div>';
+			document.body.append(pane);
+			return pane;
+		});
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		for (const pane of panes) {
+			pane.dispatchEvent(new Event("scroll"));
+		}
+		recorder.stop();
+		const [first, second] = events.flatMap((event) =>
+			event.type === 3 && event.data.source === 3 ? [event.data.id] : []
+		);
+		if (first === undefined || second === undefined) {
+			throw new Error("Missing scroll targets");
+		}
+		const scroll = (timestamp: number, id: number, y: number): ReplayEvent => ({
+			type: 3,
+			timestamp,
+			data: { source: 3, id, x: 0, y },
+		});
+		const track: ReplayEvent[] = [
+			...events
+				.filter(
+					(event) =>
+						!(
+							event.type === 3 &&
+							event.data.source === 3 &&
+							event.data.id === second
+						)
+				)
+				.map((event) => ({ ...event, timestamp: 0 })),
+			scroll(400, second, 200),
+			scroll(1000, first, 320),
+			scroll(1000, second, 520),
+		];
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: track,
+		});
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const results = [0, 100, 250, 400, 700, 850, 925, 1000, 850].map((t) => {
+			player.seek(t);
+			return [".first", ".second"].map((selector) =>
+				Math.round(doc?.querySelector(selector)?.scrollTop ?? -1)
+			);
+		});
+		player.destroy();
+		return results;
+	});
+	expect(offsets).toEqual([
+		[0, 0],
+		[0, 0],
+		[0, 100],
+		[0, 200],
+		[0, 200],
+		[160, 360],
+		[270, 470],
+		[320, 520],
+		[160, 360],
+	]);
+});
+
+test("delayed pointer batches straddle edits without moving the edits or crossing snapshots", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const initial: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({ emit: (e) => initial.push({ ...e, timestamp: 0 }) })
+			.stop();
+		const snapshot = initial.find((e) => e.type === 2);
+		if (!snapshot) {
+			throw new Error("Missing snapshot");
+		}
+		function buttonId(node: SerializedNode): number | undefined {
+			if (node.type === 2 && node.tagName === "button") {
+				return node.id;
+			}
+			if ("childNodes" in node) {
+				for (const child of node.childNodes) {
+					const id = buttonId(child);
+					if (id !== undefined) {
+						return id;
+					}
+				}
+			}
+			return undefined;
+		}
+		const id = buttonId(snapshot.data.node);
+		if (!id) {
+			throw new Error("No button");
+		}
+		const edit: ReplayEvent = {
+			type: 3,
+			timestamp: 150,
+			data: {
+				source: 0,
+				adds: [],
+				removes: [],
+				texts: [],
+				attributes: [{ id, attributes: { class: "updated" } }],
+			},
+		};
+		const batch: ReplayEvent = {
+			type: 3,
+			timestamp: 200,
+			data: {
+				source: 1,
+				positions: [
+					{ id, x: 10, y: 10, timeOffset: -100 },
+					{ id, x: 110, y: 10, timeOffset: 0 },
+				],
+			},
+		};
+		const root = document.createElement("div");
+		document.body.append(root);
+		const observations = [];
+		for (const stream of [false, true]) {
+			const player = window.replayApp.createPlayer({
+				root,
+				skipInactive: true,
+				events: stream ? [...initial, edit] : [...initial, edit, batch],
+			});
+			if (stream) {
+				player.seek(150);
+				player.append(
+					window.replayApp.decodeReplay(window.replayApp.encodeReplay([batch]))
+				);
+			}
+			const frame = root.querySelector("iframe");
+			const dot = frame?.nextElementSibling;
+			if (!frame || !dot) {
+				throw new Error("No player");
+			}
+			const read = (t: number) => {
+				player.seek(t);
+				const box = dot.getBoundingClientRect();
+				return [
+					Math.round(
+						box.left + box.width / 2 - frame.getBoundingClientRect().left
+					),
+					frame.contentDocument?.querySelector("button")?.className,
+				];
+			};
+			const positions = [100, 125, 150, 175, 200, 125].map(read);
+			player.append([
+				{ ...snapshot, timestamp: 260 },
+				{ ...batch, timestamp: 300 },
+			]);
+			observations.push([...positions, read(225), read(260), read(300)]);
+			player.destroy();
+		}
+		return observations;
+	});
+	const positions = [
+		[10, ""],
+		[35, ""],
+		[60, "updated"],
+		[85, "updated"],
+		[110, "updated"],
+		[35, ""],
+		[110, "updated"],
+		[10, ""],
+		[110, ""],
+	];
+	expect(result).toEqual([positions, positions]);
+});
+
+test("batched moves keep their timing and cross controls smoothly without hovering early", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	await page.evaluate(() => {
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	for (const [i, tag] of ["button", "p", "main", "button"].entries()) {
+		await page
+			.locator(tag)
+			.dispatchEvent("pointermove", { clientX: 10 + i * 50, clientY: 20 });
+		await page.clock.runFor(50);
+	}
+	const result = await page.evaluate(() => {
+		document.querySelector("button")?.click();
+		window.checkoutRecorder.stop();
+		const { createPlayer, extractTimeline, encodeReplay, decodeReplay } =
+			window.replayApp;
+		const events = decodeReplay(encodeReplay(window.checkoutEvents));
+		const actions = [...extractTimeline(events, { recordMovement: true })];
+		const player = createPlayer({ root: document.body, events });
+		const frame = document.querySelector("iframe");
+		const dot = frame?.nextElementSibling;
+		if (!frame || !dot) {
+			throw new Error("Missing pointer");
+		}
+		const path = [25, 50, 75, 125, 150, 75].map((at) => {
+			player.seek(at);
+			const rect = dot.getBoundingClientRect();
+			return [
+				rect.left + rect.width / 2 - frame.getBoundingClientRect().left,
+				frame.contentDocument
+					?.querySelector("button")
+					?.hasAttribute("data-rr-hover"),
+			];
+		});
+		player.destroy();
+		return {
+			path,
+			batches: events.flatMap((event) =>
+				event.type === 3 && event.data.source === 1
+					? [event.data.positions.length]
+					: []
+			),
+			times: actions
+				.filter((item) => item.kind === "move" || item.kind === "click")
+				.map((item) => item.offsetMs),
+		};
+	});
+	expect(result.batches).toEqual([1, 3]);
+	expect(result.times).toEqual([0, 50, 100, 150, 200]);
+	expect(result.path).toEqual([
+		[35, true],
+		[60, false],
+		[85, false],
+		[135, false],
+		[160, true],
+		[85, false],
+	]);
+});
+
+test("queued movement respects privacy, source changes and page exit", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	await page.evaluate(() => {
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	for (const [i, tag] of ["main", "p", "button", "main"].entries()) {
+		await page.locator(tag).dispatchEvent("pointermove", { clientX: i + 1 });
+		await page.clock.runFor(50);
+	}
+	const moves = await page.evaluate(() => {
+		document.querySelector("p")?.remove();
+		document.querySelector("button")?.setAttribute("data-replay-block", "");
+		document.querySelector("main")?.dispatchEvent(
+			new PointerEvent("pointermove", {
+				clientX: 5,
+				pointerType: "touch",
+				bubbles: true,
+			})
+		);
+		window.dispatchEvent(new Event("pagehide"));
+		window.checkoutRecorder.stop();
+		return window.checkoutEvents.flatMap(({ data }) =>
+			"positions" in data
+				? data.positions.map((point) => [data.source, point.x])
+				: []
+		);
+	});
+	expect(moves).toEqual([
+		[1, 1],
+		[1, 2],
+		[1, 4],
+		[6, 5],
+	]);
+});
+
+test("snapshot preserves outstanding moves and a frame change starts a new path", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	await page.evaluate(() => {
+		const frame = document.createElement("iframe");
+		frame.style.cssText = "position:absolute;left:200px;top:0;border:0";
+		document.body.append(frame);
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			recordIframes: true,
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	await page.locator("button").dispatchEvent("pointermove", { clientX: 10 });
+	await page.clock.runFor(50);
+	await page.locator("button").dispatchEvent("pointermove", { clientX: 60 });
+	await page.clock.runFor(50);
+	await page.evaluate(() => window.checkoutRecorder.snapshot());
+	await page.locator("button").dispatchEvent("pointermove", { clientX: 100 });
+	await page.clock.runFor(50);
+	await page
+		.frameLocator("iframe")
+		.locator("body")
+		.dispatchEvent("pointermove", { clientX: 50 });
+	const result = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		const events = window.checkoutEvents;
+		const moves = [
+			...window.replayApp.extractTimeline(events, { recordMovement: true }),
+		].flatMap((action) => (action.kind === "move" ? [action.offsetMs] : []));
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		const dot = document.querySelector("iframe + div > iframe + div");
+		if (!dot || !dot.previousElementSibling) {
+			throw new Error("Missing cursor");
+		}
+		const left = dot.previousElementSibling.getBoundingClientRect().left;
+		const path = [125, 150].map((at) => {
+			player.seek(at);
+			const rect = dot.getBoundingClientRect();
+			return rect.left + rect.width / 2 - left;
+		});
+		player.destroy();
+		return { moves, path };
+	});
+	expect(result).toEqual({ moves: [0, 50, 100, 150], path: [100, 250] });
+});
+
+test("a visibility change releases deferred panes without waiting for a paint", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const pane = document.createElement("aside");
+		pane.style.cssText = "overflow:auto;height:40px";
+		pane.innerHTML = '<div style="height:200px"></div>';
+		document.body.append(pane);
+		pane.scrollTop = 78;
+		await Promise.resolve();
+		document.dispatchEvent(new Event("visibilitychange"));
+		const positions = events.flatMap((event) =>
+			event.type === 3 && event.data.source === 3 ? [event.data.y] : []
+		);
+		pane.remove();
+		recorder.stop();
+		return positions;
+	});
+	expect(result).toEqual([78]);
+});
+
+test("insertion batches defer scroll reads and retain offsets through moves and an immediate stop", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		let reads = 0;
+		for (let i = 0; i < 100; i++) {
+			const row = document.createElement("article");
+			Object.defineProperty(row, "scrollTop", {
+				get() {
+					reads++;
+					return Reflect.get(Element.prototype, "scrollTop", this);
+				},
+			});
+			document.body.append(row);
+			await Promise.resolve();
+		}
+		const beforeLayout = reads;
+		const main = document.querySelector("main");
+		if (!main) {
+			throw new Error("Missing host");
+		}
+		function pane() {
+			const node = document.createElement("aside");
+			node.style.cssText = "overflow:auto;width:80px;height:50px";
+			node.innerHTML = '<div style="height:300px;width:400px"></div>';
+			document.body.append(node);
+			return node;
+		}
+		const moved = pane();
+		const removed = pane();
+		removed.scrollTop = 100;
+		await Promise.resolve();
+		removed.remove();
+		main.append(moved);
+		moved.scrollTo(12, 52);
+		await Promise.resolve();
+		pane().scrollTo(25, 65);
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const offsets = Array.from(doc?.querySelectorAll("aside") ?? [], (pane) => [
+			pane.scrollLeft,
+			pane.scrollTop,
+		]);
+		const rows = doc?.querySelectorAll("article").length;
+		player.destroy();
+		return {
+			beforeLayout,
+			offsets,
+			rows,
+			scrolls: events.flatMap((event) =>
+				event.type === 3 && event.data.source === 3 ? [event.data.y] : []
+			),
+		};
+	});
+	expect(result).toEqual({
+		beforeLayout: 0,
+		rows: 100,
+		offsets: [
+			[12, 52],
+			[25, 65],
+		],
+		scrolls: [52, 65],
+	});
+});
+
+test("late samples correct a previewed pointer without replacing the page at a time tie", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const initial: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({ emit: (e) => initial.push({ ...e, timestamp: 0 }) })
+			.stop();
+		const pointer = (
+			timestamp: number,
+			id: number,
+			x: number,
+			timeOffset = 0
+		): ReplayEvent => ({
+			type: 3,
+			timestamp,
+			data: { source: 1, positions: [{ id, x, y: 15, timeOffset }] },
+		});
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: [
+				...initial,
+				pointer(0, 3, 10),
+				pointer(100, 3, 110),
+				pointer(200, 3, 210),
+			],
+		});
+		const frame = document.querySelector("iframe");
+		const original = frame?.contentDocument?.body;
+		const dot = frame?.nextElementSibling;
+		if (!dot || !original) {
+			throw new Error("Missing replay");
+		}
+		const x = () => dot.getBoundingClientRect().left;
+		player.seek(50);
+		const interpolated = x();
+		player.append([pointer(200, 3, 160, -50)]);
+		const unchanged = x();
+		player.append([pointer(200, 4, 80, -110)]);
+		const corrected = x();
+		player.seek(0);
+		player.append([pointer(250, 3, 30, -250)]);
+		const result = {
+			interpolated,
+			unchanged,
+			corrected,
+			same: original === frame?.contentDocument?.body,
+		};
+		player.destroy();
+		return result;
+	});
+	expect(result.same).toBe(true);
+	expect(result.unchanged).toBe(result.interpolated);
+	expect(result.interpolated - result.corrected).toBeCloseTo(
+		50 - (70 * 50) / 90,
+		1
+	);
+});
+
+test("stopping saves the last pointer and every scrolled pane, aborting discards pending motion", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		function pane() {
+			const target = document.createElement("section");
+			target.className = "pane";
+			target.style.cssText = "height:50px;overflow:auto";
+			target.innerHTML = '<div style="height:1000px"></div>';
+			document.body.append(target);
+			return target;
+		}
+		const a = pane();
+		const b = pane();
+		function scroll(target: HTMLElement, top: number) {
+			target.scrollTop = top;
+			target.dispatchEvent(new Event("scroll"));
+		}
+		const move = (x: number) =>
+			a.dispatchEvent(
+				new PointerEvent("pointermove", { clientX: x, bubbles: true })
+			);
+		const events: ReplayEvent[] = [];
+		const rec = window.replayApp.record({ emit: (e) => events.push(e) });
+		scroll(a, 10);
+		scroll(b, 40);
+		scroll(a, 80);
+		move(10);
+		move(90);
+		rec.stop();
+		for (const event of events) {
+			event.timestamp = 0;
+		}
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: window.replayApp.decodeReplay(
+				window.replayApp.encodeReplay(events)
+			),
+		});
+		player.seek(player.duration);
+		const frame = document.querySelector("iframe");
+		const panes = Array.from(
+			frame?.contentDocument?.querySelectorAll(".pane") ?? [],
+			(el) => el.scrollTop
+		);
+		const future: ReplayEvent[] = [];
+		for (const event of events) {
+			if (
+				event.type === 3 &&
+				event.data.source === 3 &&
+				[80, 40].includes(event.data.y)
+			) {
+				future.push({
+					...event,
+					timestamp: 100,
+					data: { ...event.data, y: event.data.y + 100 },
+				});
+			}
+		}
+		player.append(future);
+		player.seek(player.duration - 50);
+		const halfway = Array.from(
+			frame?.contentDocument?.querySelectorAll(".pane") ?? [],
+			(el) => el.scrollTop
+		);
+		const lastMove = events.findLast(
+			(event) => event.type === 3 && event.data.source === 1
+		);
+		const x =
+			lastMove?.type === 3 && lastMove.data.source === 1
+				? lastMove.data.positions.at(-1)?.x
+				: null;
+		player.destroy();
+		const controller = new AbortController();
+		const discard = window.replayApp.record({
+			signal: controller.signal,
+			emit: (e) => events.push(e),
+		});
+		scroll(a, 25);
+		move(25);
+		scroll(b, 99);
+		move(99);
+		const count = events.length;
+		controller.abort();
+		discard.stop();
+		return { panes, halfway, x, afterAbort: events.length - count };
+	});
+	expect(result).toEqual({
+		panes: [80, 40],
+		halfway: [130, 90],
+		x: 90,
+		afterAbort: 0,
+	});
+});
+
+test("replay files remain readable when native gzip is unavailable", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const state = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		window.replayApp.recordDOM({ emit: (e) => events.push(e) }).stop();
+		Reflect.deleteProperty(window, "CompressionStream");
+		Reflect.deleteProperty(window, "DecompressionStream");
+		const file = await window.replayApp.writeReplayFile(events);
+		const restored = await window.replayApp.readReplayFile(file);
+		return { type: file.type, events, restored };
+	});
+	expect(state.type).toBe("application/json");
+	expect(state.restored).toEqual(state.events);
+});
+
+test.describe("rrweb 2.4.0 recordings", () => {
+	test.beforeEach(async ({ page }) => {
+		await loadApp(page);
+		await page.evaluate((files) => {
+			window.inspectReplay = (name, offsets, read) => {
+				const root = document.createElement("div");
+				document.body.append(root);
+				const { createPlayer, decodeReplay, encodeReplay } = window.replayApp;
+				const events: ReplayEvent[] = JSON.parse(files[name]);
+				const player = createPlayer({
+					root,
+					events: decodeReplay(encodeReplay(events)),
+				});
+				try {
+					return offsets.map((offset) => {
+						player.seek(offset);
+						const doc = root.querySelector("iframe")?.contentDocument;
+						if (!doc) {
+							throw new Error("Missing playback document");
+						}
+						return read(doc);
+					});
+				} finally {
+					player.destroy();
+					root.remove();
+				}
+			};
+		}, fixtures.recordings);
+	});
+
+	test("streaming every event and seeking a complete file restore the same page", async ({
+		page,
+	}) => {
+		const mismatches = await page.evaluate((recordings) => {
+			const { createPlayer, decodeReplay, encodeReplay } = window.replayApp;
+			const root = document.createElement("div");
+			document.body.append(root);
+			function state(player: ReplayPlayer) {
+				const doc = root.querySelector("iframe")?.contentDocument;
+				if (!doc?.body) {
+					throw new Error("Missing playback document");
+				}
+				return JSON.stringify([
+					player.currentTime,
+					doc.documentElement.outerHTML,
+					Array.from(doc.styleSheets, (s) =>
+						Array.from(s.cssRules, (r) => r.cssText)
+					),
+					Array.from(
+						doc.querySelectorAll("input,textarea,select"),
+						(field) => "value" in field && field.value
+					),
+					Array.from(
+						doc.querySelectorAll("iframe"),
+						(f) => f.contentDocument?.documentElement.outerHTML
+					),
+					Array.from(
+						doc.querySelectorAll("*"),
+						(el) => el.shadowRoot?.innerHTML
+					).filter(Boolean),
+				]);
+			}
+			const differences = [];
+			for (const [name, json] of Object.entries(recordings)) {
+				const events: ReplayEvent[] = JSON.parse(json);
+				const full = createPlayer({ root, events });
+				full.seek(full.duration);
+				const expected = state(full);
+				full.destroy();
+				const streamed = createPlayer({ root, events: [], skipInactive: true });
+				for (const event of events) {
+					streamed.append(decodeReplay(encodeReplay([event])));
+					streamed.seek(streamed.duration);
+				}
+				if (state(streamed) !== expected) {
+					differences.push([name, "streamed"]);
+				}
+				streamed.seek(0);
+				streamed.seek(streamed.duration);
+				if (state(streamed) !== expected) {
+					differences.push([name, "rewound"]);
+				}
+				streamed.destroy();
+			}
+			root.remove();
+			return differences;
+		}, fixtures.recordings);
+		expect(mismatches).toEqual([]);
+	});
+
+	test("media time follows play, pause, snapshot and rewind without loading a video", async ({
+		page,
+	}) => {
+		const states = await page.evaluate(() => {
+			const times = (doc: Document) => {
+				const video = doc.querySelector("video");
+				if (!video || video.currentSrc || !video.muted) {
+					throw new Error("Expected a muted offline player");
+				}
+				return Number(video.currentTime.toFixed(2));
+			};
+			return [
+				window.inspectReplay(
+					"video-playback",
+					[6500, 21_000, 22_000, 6500],
+					times
+				),
+				window.inspectReplay(
+					"video-playback-on-full-snapshot",
+					[6500, 3500, 6500],
+					times
+				),
+			];
+		});
+		expect(states).toEqual([
+			[5, 20.09, 20.09, 5],
+			[6.37, 3.37, 6.37],
+		]);
+	});
+
+	test("embedded canvas images paint inside frames without fetching external content", async ({
+		page,
+	}) => {
+		await page.evaluate((file) => {
+			const events: ReplayEvent[] = JSON.parse(file);
+			window.checkoutPlayer = window.replayApp.createPlayer({
+				root: document.body,
+				events,
+			});
+			window.checkoutPlayer.seek(550);
+		}, fixtures.recordings["canvas-in-iframe"]);
+		await expect
+			.poll(() =>
+				page.evaluate(() => {
+					const frame = document
+						.querySelector("iframe")
+						?.contentDocument?.querySelector("iframe");
+					return Array.from(
+						frame?.contentDocument?.querySelectorAll("canvas") ?? [],
+						(canvas) =>
+							canvas
+								.getContext("2d")
+								?.getImageData(0, 0, 10, 10)
+								.data.some((byte) => byte !== 0)
+					);
+				})
+			)
+			.toEqual([false, true]);
+		await page.evaluate(() => window.checkoutPlayer.destroy());
+	});
+
+	test("WebGL commands remain inert while subsequent DOM edits still play", async ({
+		page,
+	}) => {
+		const state = await page.evaluate((file) => {
+			const events: ReplayEvent[] = JSON.parse(file);
+			const player = window.replayApp.createPlayer({
+				root: document.body,
+				events,
+			});
+			player.seek(player.duration);
+			const doc = document.querySelector("iframe")?.contentDocument;
+			const canvas = doc?.querySelector("canvas");
+			const pixel = canvas?.getContext("2d")?.getImageData(0, 0, 1, 1).data[3];
+			player.append([
+				{
+					timestamp: events.at(-1)?.timestamp ?? 0,
+					type: 3,
+					data: {
+						source: 0,
+						adds: [],
+						removes: [],
+						texts: [],
+						attributes: [{ id: 16, attributes: { width: "320" } }],
+					},
+				},
+			]);
+			const result = [
+				canvas?.width,
+				canvas?.height,
+				pixel,
+				doc?.scripts.length,
+			];
+			player.destroy();
+			return result;
+		}, fixtures.recordings.webgl);
+		expect(state).toEqual([320, 100, 0, 0]);
+	});
+
+	test("dialogs keep top-layer state across mode changes, additions and rewinds", async ({
+		page,
+	}) => {
+		const states = await page.evaluate(() =>
+			window.inspectReplay(
+				"dialog-playback",
+				[132, 1500, 2000, 2500, 2600, 2700, 3000, 3500, 4000, 2000],
+				(doc) => [
+					doc.querySelectorAll("dialog[open]").length,
+					doc.querySelectorAll("dialog:modal").length,
+				]
+			)
+		);
+		expect(states).toEqual([
+			[0, 0],
+			[1, 0],
+			[0, 0],
+			[1, 1],
+			[1, 0],
+			[1, 1],
+			[1, 0],
+			[1, 1],
+			[2, 2],
+			[0, 0],
+		]);
+	});
+
+	test("pointer down and frame-to-shadow transitions update hover", async ({
+		page,
+	}) => {
+		const result = await page.evaluate(() => {
+			const background = window.inspectReplay("hover", [110, 20], (doc) => {
+				const target = doc.querySelector("div");
+				return (
+					target && doc.defaultView?.getComputedStyle(target).backgroundColor
+				);
+			});
+			const route = window.inspectReplay(
+				"iframe-shadowdom-hover",
+				[550, 1050, 1550],
+				(doc) => {
+					const frame = doc.querySelector("iframe")?.contentDocument;
+					return [
+						frame?.querySelector("span")?.hasAttribute("data-rr-hover"),
+						frame
+							?.querySelector("div")
+							?.shadowRoot?.querySelector("div")
+							?.hasAttribute("data-rr-hover"),
+					];
+				}
+			);
+			return { background, route };
+		});
+		expect(result.background).toEqual(["rgb(255, 215, 0)", "rgba(0, 0, 0, 0)"]);
+		expect(result.route).toEqual([
+			[true, false],
+			[false, true],
+			[true, false],
+		]);
+	});
+
+	test("seeks restore nested pages, shadow trees, selections and scroll positions", async ({
+		page,
+	}) => {
+		const state = await page.evaluate(() => {
+			const read = window.inspectReplay;
+			return {
+				order: read("ordering", [31, 21, 31], (d) => d.body.textContent),
+				selection: read("selection", [360, 410], (d) => {
+					const r = d.getSelection()?.getRangeAt(0);
+					return [r?.startOffset, r?.endOffset];
+				}),
+				scroll: read("scroll", [550, 1050, 1550, 2050], (d) => [
+					d.querySelector("#container")?.scrollTop ?? null,
+					d.defaultView?.scrollY,
+				]),
+				nested: read(
+					"scroll-with-parent-styles",
+					[550, 1050, 2050],
+					(d) => d.querySelector(".container")?.scrollTop ?? null
+				),
+				frames: read("iframe", [250, 550, 1050, 1550, 2050, 2550], (d) => {
+					const frames = d.querySelectorAll("iframe");
+					const inner = frames[1]?.contentDocument?.querySelectorAll("iframe");
+					const fourth = inner?.[1]?.contentDocument;
+					return [
+						frames.length,
+						inner?.length ?? 0,
+						fourth?.title ?? "",
+						!!fourth?.querySelector("iframe"),
+					];
+				}),
+				shadow: read("shadow-dom", [550, 1050], (d) => {
+					const root = d.querySelector("body > div")?.shadowRoot;
+					return [
+						root?.querySelector("span")?.textContent,
+						root?.querySelector("div")?.shadowRoot?.querySelector("span")
+							?.textContent ?? null,
+					];
+				}),
+				replacement: read("document-replacement", [110, 510], (d) => [
+					d.documentElement.lang,
+					!!d.head,
+					!!d.body,
+					!!d.doctype,
+				]),
+			};
+		});
+		expect(state).toEqual({
+			order: ["Final - correct", "Initial", "Final - correct"],
+			selection: [
+				[5, 15],
+				[11, 6],
+			],
+			scroll: [
+				[0, 0],
+				[2500, 0],
+				[2500, 250],
+				[null, 0],
+			],
+			nested: [0, 800, null],
+			frames: [
+				[0, 0, "", false],
+				[1, 0, "", false],
+				[2, 2, "", false],
+				[2, 2, "iframe 4", false],
+				[2, 2, "iframe 4", true],
+				[2, 2, "", false],
+			],
+			shadow: [
+				["shadow dom one", null],
+				["shadow dom one", "shadow dom two"],
+			],
+			replacement: [
+				["en", true, true, true],
+				["", true, true, true],
+			],
+		});
+	});
+
+	test("a removal with no matching node remains usable on the next replay", async ({
+		page,
+	}) => {
+		const result = await page.evaluate((source) => {
+			const { createPlayer } = window.replayApp;
+			const events: ReplayEvent[] = JSON.parse(source);
+			const root = document.createElement("div");
+			document.body.append(root);
+			const missing = createPlayer({
+				root,
+				events: events.filter((_, index) => index !== 2),
+			});
+			missing.seek(1000);
+			missing.destroy();
+			const full = createPlayer({ root, events });
+			const visible = [150, 1000, 50, 150, 1000].map((at) => {
+				full.seek(at);
+				return !!root
+					.querySelector("iframe")
+					?.contentDocument?.querySelector("#modal");
+			});
+			full.destroy();
+			root.remove();
+			return { visible, unchanged: JSON.stringify(events) === source };
+		}, fixtures.recordings["remove-node"]);
+		expect(result).toEqual({
+			visible: [true, false, false, true, false],
+			unchanged: true,
+		});
+	});
+
+	test("form edits preserve field titles and never turn on autocomplete", async ({
+		page,
+	}) => {
+		const states = await page.evaluate(() =>
+			window.inspectReplay("autocomplete-mutation", [150, 250, 350], (d) =>
+				Array.from(
+					d.querySelectorAll<HTMLElement>("form,input,textarea"),
+					(el) => [el.getAttribute("autocomplete"), el.title]
+				)
+			)
+		);
+		expect(states).toEqual([
+			[
+				["off", ""],
+				["off", ""],
+				["off", ""],
+			],
+			[
+				["on", ""],
+				["off", "updated"],
+				["off", "updated"],
+			],
+			[
+				[null, ""],
+				["off", "updated"],
+				["off", "updated"],
+			],
+		]);
+	});
+
+	test("restores text fields while keeping dropdown choices private", async ({
+		page,
+	}) => {
+		const state = await page.evaluate(() => ({
+			value: window.inspectReplay(
+				"bad-textarea",
+				[100],
+				(d) => d.querySelector("textarea")?.value
+			),
+			fields: window.inspectReplay(
+				"input",
+				[1050, 1550, 2050, 2550, 3050, 3550, 4050],
+				(d) => [
+					d.querySelector("select")?.selectedIndex ?? null,
+					d.querySelector("input")?.value ?? null,
+				]
+			),
+		}));
+		expect(state.value).toEqual(["this value is used for replay"]);
+		expect(state.fields).toEqual([
+			[-1, null],
+			[-1, null],
+			[-1, null],
+			[-1, ""],
+			[-1, "test input"],
+			[null, "test input"],
+			[null, null],
+		]);
+	});
+
+	test("stylesheet replacement, nested rules and old conflicting style text", async ({
+		page,
+	}) => {
+		const state = await page.evaluate(() => {
+			const read = window.inspectReplay;
+			const css = (doc: Document, selector: string) => {
+				const node = doc.querySelector(selector);
+				return node && doc.defaultView?.getComputedStyle(node);
+			};
+			const rules = (d: Document) =>
+				Array.from(d.styleSheets, (sheet) =>
+					Array.from(sheet.cssRules, (r) => r.cssText).join(" ")
+				).join(" ");
+			return {
+				bad: read("bad-style", [1, 1000], (d) => [
+					css(d, "#one")?.color,
+					css(d, "#two")?.color,
+				]),
+				missing: read(
+					"style-declaration-missing-rule",
+					[500],
+					(d) => css(d, ".existing")?.color
+				),
+				custom: read(
+					"custom-element-define-class",
+					[200],
+					(d) => css(d, "custom-element")?.display
+				),
+				add: read("style-sheet-rule-events", [1500, 3000, 3500], (d) => [
+					rules(d).includes(".css-added-at-1000-"),
+					rules(d).includes(".css-added-at-3100"),
+				]),
+				text: read("style-sheet-text-mutation", [1600, 2100, 2600, 3100], (d) =>
+					[1000, 2000, 3000].filter((n) =>
+						rules(d).includes(`.css-added-at-${n}`)
+					)
+				),
+				nested: read(
+					"nested-style-declaration",
+					[250, 350, 450, 550, 650],
+					(d) => [
+						css(d, ".test-nested")?.backgroundColor,
+						css(d, ".test-second")?.fontWeight,
+						css(d, ".test-deep")?.backgroundColor,
+					]
+				),
+			};
+		});
+		expect(state.bad).toEqual([
+			["rgb(255, 0, 0)", "rgb(255, 0, 0)"],
+			["rgb(255, 255, 0)", "rgb(255, 255, 0)"],
+		]);
+		expect(state.missing).toEqual(["rgb(0, 0, 255)"]);
+		expect(state.custom).toEqual(["block"]);
+		expect(state.add).toEqual([
+			[true, false],
+			[false, false],
+			[false, true],
+		]);
+		expect(state.text).toEqual([[], [2000], [], [3000]]);
+		expect(state.nested[0]?.[0]).toBe("rgb(255, 0, 0)");
+		expect(state.nested[1]?.[1]).toBe("700");
+		expect(state.nested[3]?.[2]).toBe("rgb(128, 0, 128)");
+		expect(state.nested[4]?.[2]).toBe("rgba(0, 0, 0, 0)");
+	});
+
+	test("shared styles survive edits and clear on empty replacement", async ({
+		page,
+	}) => {
+		const state = await page.evaluate(() => {
+			const read = window.inspectReplay;
+			const count = (d: Document) => d.adoptedStyleSheets[0]?.cssRules.length;
+			return {
+				empty: read("emptyReplaceEvents", [250, 350], count),
+				sync: read("emptyReplaceSyncEvents", [250, 350], count),
+				changes: read(
+					"adopted-style-sheet-modification",
+					[280, 330, 430, 530, 630],
+					(d) => [
+						count(d),
+						d.querySelector("iframe")?.contentDocument?.adoptedStyleSheets[0]
+							?.cssRules.length,
+						d.adoptedStyleSheets[0]?.cssRules[0]?.cssText ?? "",
+					]
+				),
+				colors: read("adopted-style-sheet", [600], (d) =>
+					[
+						d.querySelector("div"),
+						d.querySelector("#shadow-host1")?.shadowRoot?.querySelector("span"),
+						d.querySelector("iframe")?.contentDocument?.querySelector("h1"),
+						d.querySelector("#shadow-host2")?.shadowRoot?.querySelector("span"),
+					].map(
+						(el) => el?.ownerDocument.defaultView?.getComputedStyle(el).color
+					)
+				),
+			};
+		});
+		expect(state.empty).toEqual([1, 0]);
+		expect(state.sync).toEqual([1, 0]);
+		expect(state.changes).toEqual([
+			[0, 0, ""],
+			[1, 1, "div { color: yellow; }"],
+			[1, 1, "div { display: inline; }"],
+			[1, 2, "div { color: green; }"],
+			[2, 1, "div { color: green; }"],
+		]);
+		expect(state.colors).toEqual([
+			[
+				"rgb(255, 255, 0)",
+				"rgb(255, 0, 0)",
+				"rgb(0, 0, 255)",
+				"rgb(0, 128, 0)",
+			],
+		]);
+	});
+});
+test("returning to a radio keeps the choice within its form and masks values", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<form><input type="radio" name="tier" value="private-A"><input type="radio" name="tier" value="private-B"></form><form><input type="radio" name="tier" checked></form>';
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (e) => window.checkoutEvents.push(e),
+		});
+	});
+	const radios = page.getByRole("radio");
+	for (const i of [0, 1, 0]) {
+		await radios.nth(i).click();
+	}
+	const state = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		const { checkoutEvents: events } = window;
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const checked = Array.from(
+			doc?.querySelectorAll("input") ?? [],
+			(el) => el.checked
+		);
+		player.destroy();
+		return { checked, leaked: JSON.stringify(events).includes("private-") };
+	});
+	expect(state).toEqual({ checked: [true, false, true], leaked: false });
+});
+
+test("reset restores masked fields on immediate stop and respects cancellation", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML =
+			'<form id="order"><input name="elements" value="X"><input type="checkbox" checked></form><textarea form="order">default</textarea>';
+		const form = document.forms[0];
+		const field = document.querySelector("input");
+		const box = document.querySelector<HTMLInputElement>("[type=checkbox]");
+		const notes = document.querySelector("textarea");
+		if (!form || !field || !box || !notes) {
+			throw new Error("Missing form");
+		}
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		field.value = "secret";
+		box.checked = false;
+		notes.value = "private-address";
+		const before = events.length;
+		form.addEventListener("reset", (event) => event.preventDefault(), {
+			once: true,
+		});
+		form.reset();
+		await Promise.resolve();
+		const canceled = events.length - before;
+		form.reset();
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const state = [
+			doc?.querySelector("input")?.value,
+			doc?.querySelector<HTMLInputElement>("[type=checkbox]")?.checked,
+			doc?.querySelector("textarea")?.value,
+		];
+		player.destroy();
+		return {
+			canceled,
+			state,
+			leaked: /secret|private-address|default/.test(JSON.stringify(events)),
+		};
+	});
+	expect(result).toEqual({
+		canceled: 0,
+		state: ["*", true, "*******"],
+		leaked: false,
+	});
+});
+
+test("removing options cannot cause playback to invent a choice", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		document.body.innerHTML =
+			"<select><option>A</option><option>B</option><option selected>C</option></select>";
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		document.querySelector("option")?.remove();
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const select = document
+			.querySelector("iframe")
+			?.contentDocument?.querySelector("select");
+		const state = [select?.length, select?.selectedIndex];
+		player.destroy();
+		return state;
+	});
+	expect(result).toEqual([2, -1]);
+});
+
+test("moving out of a shadow root preserves later edits and works on stop", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(async () => {
+		const results = [];
+		for (const stopNow of [true, false]) {
+			document.body.innerHTML = "<article></article><aside></aside>";
+			const shadow = document
+				.querySelector("article")
+				?.attachShadow({ mode: "open" });
+			const dest = document.querySelector("aside");
+			if (!shadow || !dest) {
+				throw new Error("Missing containers");
+			}
+			const badge = document.createElement("b");
+			badge.textContent = "Ready";
+			shadow.append(badge);
+			const events: ReplayEvent[] = [];
+			const recorder = window.replayApp.record({
+				maskText: false,
+				emit: (e) => events.push(e),
+			});
+			document.body.classList.toggle("shipping");
+			dest.append(badge);
+			if (!stopNow) {
+				await Promise.resolve();
+			}
+			badge.textContent = "Done";
+			recorder.stop();
+			const player = window.replayApp.createPlayer({
+				root: document.body,
+				events,
+			});
+			player.seek(player.duration);
+			const doc = document.querySelector("iframe")?.contentDocument;
+			results.push([
+				doc?.querySelector("article")?.shadowRoot?.textContent,
+				doc?.querySelector("aside")?.textContent,
+			]);
+			player.destroy();
+		}
+		return results;
+	});
+	expect(states).toEqual([
+		["", "Done"],
+		["", "Done"],
+	]);
+});
+
+test("modal state and an existing selection survive an independent snapshot", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(async () => {
+		const dialog = document.createElement("dialog");
+		dialog.innerHTML = "<p data-replay-unmask>Confirm delivery</p>";
+		document.body.append(dialog);
+		const text = dialog.firstElementChild?.firstChild;
+		if (!text) {
+			throw new Error("Missing dialog text");
+		}
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		dialog.showModal();
+		await Promise.resolve();
+		const opened = events.splice(0);
+		document.getSelection()?.setBaseAndExtent(text, 8, text, 16);
+		recorder.snapshot();
+		const fresh = [...events];
+		dialog.close();
+		recorder.stop();
+		return [opened, fresh, events].map((batch) => {
+			const player = window.replayApp.createPlayer({
+				root: document.body,
+				events: batch,
+			});
+			player.seek(player.duration);
+			const doc = document.querySelector("iframe")?.contentDocument;
+			const state = {
+				modal: doc?.querySelector("dialog")?.matches(":modal"),
+				selection: doc?.getSelection()?.toString(),
+			};
+			player.destroy();
+			return state;
+		});
+	});
+	expect(states[0]?.modal).toBe(true);
+	expect(states[1]).toEqual({ modal: true, selection: "delivery" });
+	expect(states[2]?.modal).toBe(false);
+});
+
+test("new shadow trees capture synchronous edits and early styles without another snapshot", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const first = document.createElement("article");
+		const second = document.createElement("article");
+		document.querySelector("main")?.append(first, second);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		const style = new CSSStyleSheet();
+		style.replaceSync("b {color:green}");
+		const root = first.attachShadow({ mode: "open" });
+		root.adoptedStyleSheets = [style];
+		await Promise.resolve();
+		root.innerHTML = "<b>Ready</b><i data-replay-block>private-name</i>";
+		await Promise.resolve();
+		second.attachShadow({ mode: "open" }).textContent = "Shipped";
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const [a, b] = doc?.querySelectorAll("article") ?? [];
+		const badge = a?.shadowRoot?.querySelector("b");
+		const result = {
+			snapshots: events.filter((e) => e.type === 2).length,
+			color: badge && doc?.defaultView?.getComputedStyle(badge).color,
+			first: badge?.textContent,
+			last: b?.shadowRoot?.textContent,
+			leak: JSON.stringify(events).includes("private-name"),
+		};
+		player.destroy();
+		return result;
+	});
+	expect(result).toEqual({
+		snapshots: 1,
+		color: "rgb(0, 128, 0)",
+		first: "Ready",
+		last: "Shipped",
+		leak: false,
+	});
+});
+
+test("CSS edits inside a group survive deletion, stop and late recording", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const batches = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent = "@media all {p{padding:3px}}";
+		document.head.append(style);
+		const group = style.sheet?.cssRules[0];
+		if (!(group instanceof CSSMediaRule)) {
+			throw new Error("Missing group");
+		}
+		group.insertRule("p{padding:7px}", 1);
+		const live: ReplayEvent[] = [];
+		window.replayApp
+			.record({ recordStyles: "live", emit: (e) => live.push(e) })
+			.stop();
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		group.insertRule("p{padding:12px}", 2);
+		await Promise.resolve();
+		const inserted = [...events];
+		group.deleteRule(2);
+		recorder.stop();
+		return [live, inserted, events];
+	});
+	const states = await replayStyles(page, ...batches);
+	expect(states.map((state) => state[1])).toEqual(["7px", "12px", "7px"]);
+});
+
+test("hover on a descendant opens the menu without rewriting class names or CSS strings", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent =
+			'@media all {aside {display:none} nav:hover aside {display:block} [id="a:hover"] {padding:7px} .a\\:hover {margin:3px}}';
+		document.head.append(style);
+		const nav = document.createElement("nav");
+		nav.innerHTML =
+			'<button>Menu</button><aside id="a:hover" class="a:hover">Options</aside>';
+		document.body.append(nav);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		nav.firstElementChild?.dispatchEvent(
+			new PointerEvent("pointermove", {
+				bubbles: true,
+				clientX: 10,
+				clientY: 10,
+			})
+		);
+		nav.className = "open";
+		await Promise.resolve();
+		const over = [...events];
+		document.body.dispatchEvent(
+			new PointerEvent("pointermove", {
+				bubbles: true,
+				clientX: 40,
+				clientY: 50,
+			})
+		);
+		recorder.stop();
+		return [over, events].map((batch) => {
+			const player = window.replayApp.createPlayer({
+				root: document.body,
+				events: batch,
+			});
+			player.seek(player.duration);
+			const doc = document.querySelector("iframe")?.contentDocument;
+			const aside = doc?.querySelector("aside");
+			const css = aside && doc?.defaultView?.getComputedStyle(aside);
+			const state = [
+				css?.display,
+				css?.paddingTop,
+				css?.marginTop,
+				doc?.querySelector("nav")?.className,
+			];
+			player.destroy();
+			return state;
+		});
+	});
+	expect(states).toEqual([
+		["block", "7px", "3px", "open"],
+		["none", "7px", "3px", "open"],
+	]);
+});
+
+test("headless checkout explains failures and retries without reading field values or recording the DOM", async ({
+	page,
+}) => {
+	const requests = await loadApp(page);
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<form data-replay-label="checkout"><input type="email" aria-label="Email" required data-replay-label="email"><button data-replay-label="place-order"><span>Order</span></button><select><option>First</option><option data-replay-label="private-choice">private-value</option></select></form><main>private-cart</main>';
+		const form = document.querySelector("form");
+		const field = document.querySelector("input");
+		if (!form || !field) {
+			throw new Error("Missing checkout");
+		}
+		form.addEventListener("submit", (e) => {
+			e.preventDefault();
+			history.pushState(
+				{ order: "private-payload" },
+				"",
+				"/order/private-number?token=private-query#private-hash"
+			);
+			history.replaceState(null, "", "?key=private-key");
+		});
+		window.timeline = [];
+		const observer = window.MutationObserver;
+		Reflect.deleteProperty(window, "MutationObserver");
+		try {
+			window.activityRecorder = window.replayApp.recordHeadless({
+				maskPath: (path) => path.replace("private-number", ":order"),
+				emit: (event) => window.timeline.push(event),
+			});
+		} finally {
+			window.MutationObserver = observer;
+		}
+		const cart = document.querySelector("main");
+		if (cart) {
+			cart.innerHTML = "<div>private-new-row</div>".repeat(1500);
+		}
+	});
+	await page.getByText("Order", { exact: true }).click();
+	await page.getByLabel("Email").pressSequentially("private-name@example.test");
+	await page.locator("select").selectOption({ index: 1 });
+	await page.getByText("Order", { exact: true }).click();
+	const events = await page.evaluate(() => {
+		const field = document.querySelector("input");
+		if (!field) {
+			throw new Error("Missing input");
+		}
+		let reads = 0;
+		Object.defineProperty(field, "value", {
+			get() {
+				reads++;
+				return "private-read";
+			},
+			configurable: true,
+		});
+		field.dispatchEvent(new Event("change", { bubbles: true }));
+		window.dispatchEvent(
+			new ErrorEvent("error", {
+				message: "private-exception",
+				filename: "private-link",
+			})
+		);
+		window.dispatchEvent(new Event("offline"));
+		window.dispatchEvent(new Event("online"));
+		window.activityRecorder.stop();
+		return { log: window.timeline, reads };
+	});
+	expect(events.reads).toBe(0);
+	expect(requests).toEqual([]);
+	const { log } = events;
+	const saved = encodeRecount({ kind: "timeline", events: log });
+	expect(parseRecount(saved).events).toEqual(log);
+	expect(JSON.stringify(log)).not.toMatch(
+		/private-|childNodes|snapshot|changes|selectedIndex|textContent/
+	);
+	expect(log.filter((e) => e.kind === "page").map((e) => e.url)).toEqual([
+		"https://shop.example.test/checkout",
+		"https://shop.example.test/order/:order",
+	]);
+	const clicks = log.filter((e) => e.kind === "click");
+	expect(clicks).toHaveLength(2);
+	expect(clicks[0]).toMatchObject({
+		userTriggered: true,
+		target: { label: "place-order", tag: "button" },
+	});
+	expect(clicks[1]?.nodeId).toBe(clicks[0]?.nodeId);
+	expect(log.filter((e) => e.kind === "input" && e.userTriggered)).toHaveLength(
+		2
+	);
+	expect(
+		log.filter((e) => ["invalid", "submit"].includes(e.kind))
+	).toMatchObject([
+		{
+			kind: "invalid",
+			reason: "valueMissing",
+			target: { type: "email", label: "email" },
+		},
+		{ kind: "submit", target: { tag: "form", label: "checkout" } },
+	]);
+	expect(log.filter((e) => e.kind === "move")).toHaveLength(0);
+	expect(
+		log.filter((event) => event.kind === "error" || event.kind === "connection")
+	).toMatchObject([
+		{ category: "exception" },
+		{ online: false },
+		{ online: true },
+	]);
+});
+
+test("headless recording respects shadow boundaries, live blocks, consent, abort and disabled observers", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const log: TimelineEvent[] = [];
+		const host = document.createElement("article");
+		document.body.append(host);
+		const root = host.attachShadow({ mode: "open" });
+		root.innerHTML =
+			'<button data-replay-label="private-button">private-title</button>';
+		const button = root.querySelector("button");
+		if (!button) {
+			throw new Error("Missing action");
+		}
+		host.className = "rr-block";
+		const controller = new AbortController();
+		let active = true;
+		const recorder = window.replayApp.recordHeadless({
+			emit: (e) => log.push(e),
+			signal: controller.signal,
+			active: () => active,
+			recordInputs: false,
+			recordErrors: false,
+		});
+		button.click();
+		host.className = "";
+		host.setAttribute("data-replay-block", "");
+		button.click();
+		host.removeAttribute("data-replay-block");
+		active = false;
+		button.click();
+		active = true;
+		button.setAttribute("data-replay-label", "continue");
+		button.click();
+		document.querySelector("input")?.dispatchEvent(new Event("change"));
+		window.dispatchEvent(new ErrorEvent("error"));
+		controller.abort();
+		button.click();
+		recorder.stop();
+		return log;
+	});
+	expect(result).toMatchObject([
+		{ kind: "page" },
+		{ kind: "click", target: { label: "continue" }, userTriggered: false },
+	]);
+});
+
+test("a failure while recording page changes stops the recorder and reaches onError once", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const errors: string[] = [];
+		const changes: ReplayEvent[] = [];
+		window.replayApp.record({
+			emit: (event) => {
+				if (event.type === 3 && event.data.source === 0) {
+					changes.push(event);
+					throw new Error("queue full");
+				}
+			},
+			onError: (error) => errors.push(String(error)),
+		});
+		const add = () => document.body.append(document.createElement("p"));
+		add();
+		await new Promise((done) => setTimeout(done, 50));
+		add();
+		await new Promise((done) => setTimeout(done, 50));
+		return { errors, changes: changes.length };
+	});
+	expect(result).toEqual({ errors: ["Error: queue full"], changes: 1 });
+});
+
+test("headless and visual observers detach independently and recover after a failed emitter", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const original = History.prototype.pushState;
+		const input = () =>
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+		const setter = input();
+		const saved: TimelineEvent[] = [];
+		const failed: string[] = [];
+		const first = window.replayApp.recordHeadless({
+			emit: (e) => {
+				if (e.kind === "click") {
+					throw new Error("queue full");
+				}
+			},
+			onError: (e) => failed.push(String(e)),
+		});
+		const second = window.replayApp.recordHeadless({
+			emit: (e) => saved.push(e),
+		});
+		const inputUntouched = setter === input();
+		const a = window.replayApp.record({ emit: () => {} });
+		const trace: ReplayEvent[] = [];
+		const b = window.replayApp.record({ emit: (e) => trace.push(e) });
+		document.querySelector("button")?.click();
+		first.stop();
+		a.stop();
+		history.pushState(null, "", "/review");
+		const field = document.querySelector("input");
+		if (!field) {
+			throw new Error("Missing field");
+		}
+		field.value = "private-zip";
+		field.dispatchEvent(new Event("change"));
+		document.querySelector("button")?.click();
+		b.stop();
+		second.stop();
+		history.pushState(null, "", "/ignored");
+		return {
+			failed,
+			saved,
+			inputUntouched,
+			restored: original === History.prototype.pushState && input() === setter,
+			visual: trace.filter((e) => e.type === 3 && e.data.source === 5),
+		};
+	});
+	expect(result.failed).toEqual(["Error: queue full"]);
+	expect(
+		result.saved.filter((e) => e.kind === "page").map((e) => e.url)
+	).toEqual([
+		"https://shop.example.test/checkout",
+		"https://shop.example.test/review",
+	]);
+	expect(result.saved.filter((e) => e.kind === "click")).toHaveLength(2);
+	expect(result.visual).toHaveLength(1);
+	expect(result.inputUntouched && result.restored).toBe(true);
+	expect(JSON.stringify(result)).not.toContain("private-");
+});
+
+test("headless movement drains pending samples at stop and discards them at abort", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install();
+	await page.clock.pauseAt(new Date(Date.now() + 60_000));
+	const result = await page.evaluate(() => {
+		const target = document.querySelector("button");
+		if (!target) {
+			throw new Error("Missing target");
+		}
+		function run(button: HTMLButtonElement, discard: boolean) {
+			const log: TimelineEvent[] = [];
+			const c = new AbortController();
+			const rec = window.replayApp.recordHeadless({
+				emit: (e) => log.push(e),
+				recordMovement: true,
+				signal: c.signal,
+			});
+			for (const x of [11, 21, 31]) {
+				button.dispatchEvent(
+					new PointerEvent("pointermove", { clientX: x, bubbles: true })
+				);
+			}
+			if (discard) {
+				c.abort();
+			}
+			rec.stop();
+			rec.stop();
+			return log.filter((e) => e.kind === "move").map((e) => e.x);
+		}
+		return [run(target, false), run(target, true)];
+	});
+	expect(result).toEqual([[11, 31], [11]]);
+});
+
+test("a cooperating frame keeps sibling order, CSS declarations and action targets when its IDs collide with the host", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const frame = document.createElement("iframe");
+		frame.sandbox.add("allow-scripts");
+		const child: ReplayEvent[] = [
+			{
+				type: 2,
+				timestamp: 1,
+				data: {
+					initialOffset: { top: 0, left: 0 },
+					node: {
+						type: 0,
+						id: 1,
+						childNodes: [
+							{
+								type: 2,
+								id: 2,
+								tagName: "html",
+								childNodes: [
+									{
+										type: 2,
+										id: 3,
+										tagName: "body",
+										childNodes: [
+											{
+												type: 2,
+												id: 4,
+												tagName: "style",
+												attributes: { _cssText: "button { color: red }" },
+												childNodes: [],
+											},
+											{ type: 2, id: 5, tagName: "span", childNodes: [] },
+											{ type: 2, id: 6, tagName: "label", childNodes: [] },
+										],
+									},
+								],
+							},
+						],
+					},
+				},
+			},
+			{
+				type: 3,
+				timestamp: 2,
+				data: {
+					source: 0,
+					removes: [],
+					texts: [],
+					attributes: [],
+					adds: [
+						{
+							parentId: 3,
+							previousId: 5,
+							nextId: null,
+							node: {
+								type: 2,
+								id: 7,
+								tagName: "button",
+								attributes: { "data-replay-label": "confirm" },
+								childNodes: [],
+							},
+						},
+					],
+				},
+			},
+			{
+				type: 3,
+				timestamp: 3,
+				data: {
+					source: 13,
+					id: 4,
+					index: [0],
+					set: { property: "color", value: "blue" },
+				},
+			},
+			{
+				type: 3,
+				timestamp: 4,
+				data: {
+					source: 13,
+					id: 4,
+					index: [0],
+					set: {
+						property: "--icon",
+						value: "url(https://shop.example.test/logo?private-key)",
+					},
+				},
+			},
+			{ type: 3, timestamp: 5, data: { source: 2, id: 7, type: 2 } },
+		];
+		frame.srcdoc = `<script>addEventListener("message",e=>{if(e.data.type==="read") for(const item of ${JSON.stringify(child)}) e.ports[0].postMessage(item)})</script>`;
+		const loaded = new Promise<void>((resolve) =>
+			frame.addEventListener("load", () => resolve(), { once: true })
+		);
+		document.body.append(frame);
+		await loaded;
+		const events: ReplayEvent[] = [];
+		const complete = Promise.withResolvers<void>();
+		const recorder = window.replayApp.record({
+			recordIframes: true,
+			frameMessages: { ready: "ready", snapshot: "read" },
+			emit: (e) => {
+				events.push(e);
+				if (e.type === 3 && e.data.source === 2) {
+					complete.resolve();
+				}
+			},
+		});
+		await complete.promise;
+		recorder.stop();
+		const root = document.createElement("aside");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		player.seek(player.duration);
+		const click = [...window.replayApp.extractTimeline(events)].find(
+			(e) => e.kind === "click"
+		);
+		const button = click && player.getNode(click.nodeId);
+		const state =
+			button?.nodeType === 1 && button.ownerDocument?.querySelector("button");
+		const value = state && {
+			target: click?.target,
+			sibling: state.nextElementSibling?.localName,
+			color: getComputedStyle(state).color,
+			leak: JSON.stringify(events).includes("private-"),
+		};
+		player.destroy();
+		return value;
+	});
+	expect(result).toMatchObject({
+		target: { label: "confirm" },
+		sibling: "label",
+		color: "rgb(0, 0, 255)",
+		leak: false,
+	});
+});
+
+test("a bad selection reports an error and the next event still renders", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (event) => events.push(event),
+		});
+		const text = document.querySelector("p")?.firstChild;
+		if (!text) {
+			throw new Error("Missing status");
+		}
+		text.nodeValue = "Confirmed";
+		recorder.stop();
+		const edit = events.find((event) => event.type === 3);
+		const id = edit?.data.source === 0 && edit.data.texts[0]?.id;
+		if (!id || !edit) {
+			throw new Error("Missing edit");
+		}
+		events.splice(events.indexOf(edit), 0, {
+			type: 3,
+			timestamp: edit.timestamp,
+			data: {
+				source: 14,
+				ranges: [{ start: id, startOffset: 999, end: id, endOffset: 999 }],
+			},
+		});
+		const errors: unknown[] = [];
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+			onError: (error) => errors.push(error),
+		});
+		player.seek(player.duration);
+		const status = player.getNode(id)?.nodeValue;
+		player.destroy();
+		return { errors: errors.length, status };
+	});
+	expect(result).toEqual({ errors: 1, status: "Confirmed" });
+});
+
+test("headless recording restores route context when consent resumes and stops if consent changes during delivery", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const log: TimelineEvent[] = [];
+		let active = false;
+		const recorder = window.replayApp.recordHeadless({
+			active: () => active,
+			emit: (e) => {
+				log.push(e);
+				if (e.kind === "page" && e.url.endsWith("/complete")) {
+					active = false;
+				}
+			},
+		});
+		const button = document.querySelector("button");
+		if (!button) {
+			throw new Error("Missing button");
+		}
+		button.click();
+		history.pushState(null, "", "/review");
+		active = true;
+		button.click();
+		active = false;
+		history.replaceState(null, "", "/complete");
+		active = true;
+		button.click();
+		recorder.stop();
+		return log;
+	});
+	expect(result).toMatchObject([
+		{ kind: "page", url: "https://shop.example.test/review" },
+		{ kind: "click" },
+		{ kind: "page", url: "https://shop.example.test/complete" },
+	]);
+});

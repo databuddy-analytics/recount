@@ -1,0 +1,226 @@
+import {
+	EVENT_FULL_SNAPSHOT,
+	EVENT_INCREMENTAL_SNAPSHOT,
+	EVENT_META,
+	SOURCE_INPUT,
+	SOURCE_MUTATION,
+	SOURCE_STYLE_DECLARATION,
+} from "./codes";
+import type {
+	AttributeMutation,
+	Attributes,
+	ReplayEvent,
+	SerializedNode,
+	StyleChange,
+} from "./events";
+
+export type MaskPath = (pathname: string) => string;
+
+interface ReplayPrivacyOptions {
+	base?: string;
+	maskPath?: MaskPath;
+	maskDisplayValues?: boolean;
+	attributeTargets?: ReadonlyMap<number, Element>;
+}
+
+const TEXT_ATTRIBUTES = new Set(
+	"alt aria-description aria-label aria-placeholder aria-roledescription aria-valuetext content label placeholder summary title".split(
+		" "
+	)
+);
+const STYLING_DATA_ATTRIBUTES = new Set(
+	"data-active data-align data-checked data-closed data-disabled data-expanded data-focus data-headlessui-state data-highlighted data-hover data-motion data-open data-orientation data-placeholder data-pressed data-selected data-side data-size data-slot data-state data-swipe data-theme data-variant".split(
+		" "
+	)
+);
+const URL_ATTRIBUTES = new Set(
+	"action background cite data formaction href poster rr_src src xlink:href".split(
+		" "
+	)
+);
+const LOCAL_RESOURCE = /^#[a-zA-Z_][\w.:-]*$/;
+const WHITESPACE = /\s/;
+const NON_WHITESPACE = /\S/g;
+const CSS_URL = /url\(\s*(["']?)([^"')]*)\1\s*\)/gi;
+
+export function maskInput(value: string): string {
+	return "*".repeat(value.length);
+}
+
+export function maskText(text: string): string {
+	return WHITESPACE.test(text)
+		? text.replaceAll(NON_WHITESPACE, "*")
+		: maskInput(text);
+}
+
+function isMaskedDataAttribute(key: string): boolean {
+	return (
+		key.startsWith("data-") &&
+		!key.startsWith("data-replay-") &&
+		!STYLING_DATA_ATTRIBUTES.has(key)
+	);
+}
+
+export function cleanReplayUrl(
+	value: string,
+	maskPath?: MaskPath,
+	base?: string
+) {
+	if (!value) {
+		return "";
+	}
+	try {
+		const relative = !base && value.startsWith("/") && !value.startsWith("//");
+		const url = new URL(value, relative ? "https://relative.invalid" : base);
+		if (
+			(url.protocol !== "http:" && url.protocol !== "https:") ||
+			(relative && url.origin !== "https://relative.invalid")
+		) {
+			return "";
+		}
+		const path = maskPath ? maskPath(url.pathname) : url.pathname;
+		return (relative ? "" : url.origin) + path;
+	} catch {
+		return "";
+	}
+}
+
+export function cleanStyleUrls(
+	style: string,
+	maskPath?: MaskPath,
+	base?: string
+): string {
+	return style.replaceAll(CSS_URL, (match, quote: string, url: string) =>
+		url.startsWith("data:image/") || LOCAL_RESOURCE.test(url)
+			? match
+			: `url(${quote}${cleanReplayUrl(url, maskPath, base)}${quote})`
+	);
+}
+
+function cleanStyleObject(
+	style: StyleChange,
+	maskPath?: MaskPath,
+	base?: string
+): void {
+	for (const [property, value] of Object.entries(style)) {
+		if (typeof value === "string") {
+			style[property] = cleanStyleUrls(value, maskPath, base);
+		} else if (Array.isArray(value)) {
+			style[property] = [cleanStyleUrls(value[0], maskPath, base), value[1]];
+		}
+	}
+}
+
+export function isNumericDisplay(tag: string | undefined) {
+	return tag === "progress" || tag === "meter" || tag === "li";
+}
+
+function cleanAttributes(
+	input: Attributes | AttributeMutation["attributes"],
+	{ maskPath, base, maskDisplayValues }: ReplayPrivacyOptions,
+	svg = false,
+	tag?: string
+): boolean {
+	let retained = false;
+	for (const name of Object.keys(input)) {
+		if (name === "class" || name === "id") {
+			retained = true;
+			continue;
+		}
+		const value = input[name];
+		const key = name.toLowerCase();
+		if (
+			key === "srcdoc" ||
+			key === "selected" ||
+			key === "srcset" ||
+			key === "ping" ||
+			key.startsWith("on")
+		) {
+			Reflect.deleteProperty(input, name);
+			continue;
+		}
+		retained = true;
+		if (typeof value === "string") {
+			if (key === "value") {
+				if (
+					maskDisplayValues ||
+					!isNumericDisplay(tag) ||
+					!Number.isFinite(Number(value))
+				) {
+					input[name] = maskInput(value);
+				}
+			} else if (TEXT_ATTRIBUTES.has(key) || isMaskedDataAttribute(key)) {
+				input[name] = maskText(value);
+			} else if (URL_ATTRIBUTES.has(key)) {
+				if (
+					((svg && key === "href") || key === "xlink:href") &&
+					LOCAL_RESOURCE.test(value)
+				) {
+					continue;
+				}
+				input[name] = cleanReplayUrl(value, maskPath, base);
+			} else if (key === "style") {
+				input[name] = cleanStyleUrls(value, maskPath, base);
+			}
+		} else if (key === "style" && value && typeof value === "object") {
+			cleanStyleObject(value, maskPath, base);
+		}
+	}
+	return retained;
+}
+
+function cleanNode(root: SerializedNode, options: ReplayPrivacyOptions): void {
+	const stack = [root];
+	for (let node = stack.pop(); node; node = stack.pop()) {
+		if ("attributes" in node && node.attributes) {
+			cleanAttributes(node.attributes, options, node.isSVG, node.tagName);
+		}
+		if ("childNodes" in node) {
+			for (const child of node.childNodes) {
+				stack.push(child);
+			}
+		}
+	}
+}
+
+export function cleanRecorderEvent(
+	clean: ReplayEvent,
+	options: ReplayPrivacyOptions = {}
+): ReplayEvent | undefined {
+	try {
+		if (clean.type === EVENT_META) {
+			clean.data.href = cleanReplayUrl(clean.data.href, options.maskPath);
+		} else if (clean.type === EVENT_FULL_SNAPSHOT) {
+			cleanNode(clean.data.node, options);
+		} else if (clean.type === EVENT_INCREMENTAL_SNAPSHOT) {
+			if (clean.data.source === SOURCE_MUTATION) {
+				for (const add of clean.data.adds) {
+					cleanNode(add.node, options);
+				}
+				clean.data.attributes = clean.data.attributes.filter((change) => {
+					const target = options.attributeTargets?.get(change.id);
+					return cleanAttributes(
+						change.attributes,
+						options,
+						target?.namespaceURI === "http://www.w3.org/2000/svg",
+						target?.localName
+					);
+				});
+			} else if (
+				clean.data.source === SOURCE_STYLE_DECLARATION &&
+				clean.data.set?.value
+			) {
+				clean.data.set.value = cleanStyleUrls(
+					clean.data.set.value,
+					options.maskPath,
+					options.base
+				);
+			} else if (clean.data.source === SOURCE_INPUT) {
+				clean.data.text = maskInput(clean.data.text);
+			}
+		}
+		return clean;
+	} catch {
+		return undefined;
+	}
+}

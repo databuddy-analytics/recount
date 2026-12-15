@@ -1,0 +1,102 @@
+{
+  "name": "@databuddy/replay",
+  "version": "1.0.1",
+  "description": "Recount records browser sessions for visual playback or headless analysis with no runtime dependencies.",
+  "keywords": [
+    "session-replay",
+    "session-recording",
+    "rrweb",
+    "replay",
+    "dom",
+    "recorder",
+    "player",
+    "privacy"
+  ],
+  "homepage": "https://github.com/databuddy-analytics/recount#readme",
+  "bugs": {
+    "url": "https://github.com/databuddy-analytics/recount/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/databuddy-analytics/recount.git"
+  },
+  "license": "MIT",
+  "author": "Databuddy Analytics, Inc.",
+  "type": "module",
+  "sideEffects": false,
+  "packageManager": "bun@1.4.5",
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "directory": "dist"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "bench": "bun run build && bun tests/bench.ts",
+    "build": "bun --bun tsdown",
+    "dev": "bun --bun tsdown --watch",
+    "dev:deps": "bun run build",
+    "check-types": "bun check --no-script && bun check --no-script -p tests/tsconfig.json",
+    "test": "bun test --randomize tests --path-ignore-patterns='**/*.spec.ts'",
+    "test:browser": "bun run build && playwright test --browser=all tests/browser.spec.ts",
+    "format": "oxfmt",
+    "lint": "oxfmt --check && oxlint"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "bun": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./codec": {
+      "types": "./dist/codec.d.ts",
+      "bun": "./src/codec.ts",
+      "default": "./dist/codec.js"
+    },
+    "./events": {
+      "types": "./dist/events.d.ts",
+      "bun": "./src/events.ts",
+      "default": "./dist/events.js"
+    },
+    "./format": {
+      "types": "./dist/format.d.ts",
+      "bun": "./src/format.ts",
+      "default": "./dist/format.js"
+    },
+    "./headless": {
+      "types": "./dist/headless.d.ts",
+      "bun": "./src/headless.ts",
+      "default": "./dist/headless.js"
+    },
+    "./record": {
+      "types": "./dist/record.d.ts",
+      "bun": "./src/record.ts",
+      "default": "./dist/record.js"
+    },
+    "./dom": {
+      "types": "./dist/dom.d.ts",
+      "bun": "./src/dom.ts",
+      "default": "./dist/dom.js"
+    },
+    "./player": {
+      "types": "./dist/player.d.ts",
+      "bun": "./src/player.ts",
+      "default": "./dist/player.js"
+    }
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "@sinclair/typebox": "^0.34.52",
+    "@types/bun": "1.4.5",
+    "ajv": "8.20.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "rrweb-record-baseline": "npm:@rrweb/record@2.4.0",
+    "rrweb-replay-baseline": "npm:@rrweb/replay@2.4.0",
+    "tsdown": "0.23.4",
+    "typescript": "7.0.2"
+  }
+}

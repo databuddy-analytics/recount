@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "types": ["bun"]
+  },
+  "include": ["../src", "./**/*.ts"],
+  "exclude": []
+}
