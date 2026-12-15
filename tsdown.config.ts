@@ -63,7 +63,8 @@ export default defineConfig([
 			{ from: ["format/README.md", "format/vectors.json"], to: "dist/format" },
 		],
 		dts: true,
-		minify: false,
+		minify: true,
+		sourcemap: true,
 		plugins: [
 			{
 				name: "standalone-package",
