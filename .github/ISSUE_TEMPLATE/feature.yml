@@ -1,0 +1,16 @@
+name: Feature request
+description: Something Recount should record, play or export
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: What you're trying to do and what's missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: size
+    attributes:
+      label: Size and privacy
+      description: Recount keeps its recorder small and masks by default. Say whether this could work as an option that's off by default.
