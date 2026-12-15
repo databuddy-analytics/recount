@@ -625,6 +625,53 @@ test("the timeline resolves a control at the instant of a click, with no text or
 	expect(replay).toEqual(events);
 });
 
+test("the timeline follows HTML input and button types when reading form actions", () => {
+	function control(tagName: string, type: string) {
+		return snapshot({
+			id: 1,
+			type: 2,
+			tagName,
+			attributes: { type },
+			childNodes: [],
+		});
+	}
+	const click: ReplayEvent = {
+		type: 3,
+		timestamp: 101,
+		data: { source: 2, type: 2, id: 1 },
+	};
+	function input(isChecked: boolean): ReplayEvent {
+		return {
+			type: 3,
+			timestamp: 101,
+			data: { source: 5, id: 1, text: "", isChecked },
+		};
+	}
+	const trace = [
+		...extractTimeline([
+			control("input", "CHECKBOX"),
+			input(true),
+			input(false),
+			control("input", "RaDiO"),
+			input(true),
+			control("input", "chec\u212Abox"),
+			click,
+			control("button", "BUTTON"),
+			click,
+			control("button", "email"),
+			click,
+		]),
+	];
+	expect(trace.filter((event) => event.kind !== "snapshot")).toMatchObject([
+		{ kind: "input", target: { type: "checkbox" }, checked: true },
+		{ kind: "input", target: { type: "checkbox" }, checked: false },
+		{ kind: "input", target: { type: "radio" }, checked: true },
+		{ kind: "click", target: { type: "text" } },
+		{ kind: "click", target: { type: "button" } },
+		{ kind: "click", target: { type: "submit" } },
+	]);
+});
+
 test("a timeline honors blocked ancestors added out of order and expires the entire subtree on removal", () => {
 	const change = (
 		data: Partial<MutationData> & { source: 0 }
