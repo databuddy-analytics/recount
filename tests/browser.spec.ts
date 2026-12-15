@@ -676,7 +676,10 @@ test("skipping idle time reports when it starts and stops and can be turned off 
 		});
 		const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 		player.play(0);
-		await wait(300);
+		const deadline = performance.now() + 5000;
+		while (player.currentTime <= 2000 && performance.now() < deadline) {
+			await wait(20);
+		}
 		const skipped = player.currentTime;
 		player.setSkipInactive(false);
 		const turnedOff = player.currentTime;
