@@ -5,6 +5,6 @@
     "lib": ["DOM", "DOM.Iterable", "ESNext"],
     "types": ["bun"]
   },
-  "include": ["../src", "./**/*.ts"],
+  "include": ["../src", "./**/*.ts", "../demo/**/*.ts"],
   "exclude": []
 }
