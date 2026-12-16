@@ -691,6 +691,51 @@ test("skipping idle time reports when it starts and stops and can be turned off 
 	expect(result).toEqual({ skips: [true, false], skipped: true, normal: true });
 });
 
+test("a late pointer batch cannot rewind an active skip", async ({ page }) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({ emit: (event) => events.push({ ...event, timestamp: 0 }) })
+			.stop();
+		events.push({
+			type: 3,
+			timestamp: 20_000,
+			data: { source: 3, id: 1, x: 0, y: 100 },
+		});
+		window.checkoutPlayer = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+			skipInactive: true,
+			autoPlay: true,
+		});
+	});
+	await page.clock.fastForward(4950);
+	const before = await page.evaluate(() => {
+		const player = window.checkoutPlayer;
+		player.append([
+			{
+				type: 3,
+				timestamp: 20_100,
+				data: {
+					source: 1,
+					positions: [{ id: 1, x: 12, y: 30, timeOffset: -400 }],
+				},
+			},
+		]);
+		return player.currentTime;
+	});
+	expect(before).toBeGreaterThan(19_700);
+	expect(before).toBeLessThan(20_000);
+	await page.clock.fastForward(80);
+	expect(await page.evaluate(() => window.checkoutPlayer.currentTime)).toBe(
+		20_000
+	);
+	await page.evaluate(() => window.checkoutPlayer.destroy());
+});
+
 test("the replayed page loads remote images only when the embedder's policy allows them", async ({
 	page,
 }) => {

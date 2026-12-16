@@ -15,7 +15,7 @@ npm install @databuddy/replay
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,106 B | 626 B |
 | `/record` → `record` | Snapshots, DOM changes and interactions | 26,875 B | 10,535 B |
 | `/dom` → `recordDOM` | Snapshots and DOM changes only | 15,186 B | 6,360 B |
-| `/player` → `createPlayer` | Sandboxed playback and seeking | 17,943 B | 7,505 B |
+| `/player` → `createPlayer` | Sandboxed playback and seeking | 17,955 B | 7,507 B |
 
 ## Benchmarks
 
@@ -29,8 +29,8 @@ Recorder · 63.8% fewer bytes · 2.76×
 Recount  ██▎                         26,875 B    10,535 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
-Player · 93.6% fewer bytes · 15.61×
-Recount  █▌                          17,943 B     7,505 B
+Player · 93.6% fewer bytes · 15.60×
+Recount  █▌                          17,955 B     7,507 B
 rrweb    ████████████████████████   280,141 B    86,897 B
 ```
 

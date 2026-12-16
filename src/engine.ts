@@ -167,6 +167,7 @@ export function createPlaybackEngine(
 			cursor = 0;
 			seek(displayedAt - start);
 		} else {
+			nextInteraction = upperBound(interactions, position, time);
 			const previous = pointer?.data.positions[0];
 			if (previous) {
 				screen.move(false, previous);
