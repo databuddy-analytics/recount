@@ -1,7 +1,17 @@
 import { deepStrictEqual, ok } from "node:assert";
 import { cpus } from "node:os";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import {
+	brotliCompressSync,
+	brotliDecompressSync,
+	constants,
+	deflateRawSync,
+	gunzipSync,
+	gzipSync,
+	inflateRawSync,
+	zstdCompressSync,
+	zstdDecompressSync,
+} from "node:zlib";
 import { chromium, type Page } from "@playwright/test";
 import { decodeReplay, encodeReplay } from "../src/codec";
 import {
@@ -10,6 +20,7 @@ import {
 	type ReplayEvent,
 	type SerializedNode,
 } from "../src/events";
+import { extractTimeline } from "../src/headless";
 import fixtures from "./rrweb.json" with { type: "json" };
 import { catalogEvents, motionEvents } from "./workloads";
 
@@ -18,6 +29,8 @@ declare global {
 		workload: () => void;
 		recount: typeof import("../src/record").record;
 		rrweb: typeof import("rrweb-record-baseline").record;
+		player: typeof import("../src/player").createPlayer;
+		rrwebPlayer: typeof import("rrweb-replay-baseline").Replayer;
 	}
 }
 
@@ -141,6 +154,15 @@ function percentiles(samples: number[]) {
 	return { median: at(0.5), p95: at(0.95) };
 }
 
+function compareTimes(times: Record<"rrweb" | "recount", number[]>) {
+	const rrweb = percentiles(times.rrweb);
+	const recount = percentiles(times.recount);
+	console.table({
+		median: compare(rrweb.median, recount.median),
+		p95: compare(rrweb.p95, recount.p95),
+	});
+}
+
 async function updates(page: Page, layout: "end" | "each") {
 	await page.setContent("<!doctype html><main></main>");
 	return page.evaluate(
@@ -155,7 +177,7 @@ async function updates(page: Page, layout: "end" | "each") {
 				rrweb: [],
 				recount: [],
 			};
-			const bytes = { rrweb: 0, recount: 0 };
+			const recordings = { rrweb: "", recount: "" };
 			const main = document.querySelector("main");
 			if (!main) {
 				throw new Error("Missing catalog");
@@ -238,14 +260,10 @@ async function updates(page: Page, layout: "end" | "each") {
 							`${name} did not record every update within the timing window`
 						);
 					}
-					if (!bytes[name]) {
-						bytes[name] = new TextEncoder().encode(
-							JSON.stringify(events)
-						).length;
-					}
+					recordings[name] ||= JSON.stringify(events);
 				}
 			}
-			return { times, bytes };
+			return { times, recordings };
 		},
 		{
 			incremental: EventType.IncrementalSnapshot,
@@ -269,7 +287,164 @@ const scripts = {
 	dom: await bundle("../dist/dom.js", "recordDOM"),
 	headless: await bundle("../dist/headless.js", "recordHeadless"),
 	timeline: await bundle("../dist/headless.js", "extractTimeline"),
+	actions: await bundle("../dist/events.js", "replayActions"),
 };
+
+function loadScript(page: Page, name: keyof typeof scripts) {
+	return page.addScriptTag({
+		content: `${scripts[name]}\nwindow.${name} = window.entry;`,
+	});
+}
+
+function medianMs(run: () => unknown) {
+	const samples: number[] = [];
+	for (let i = -5; i < 31; i++) {
+		const start = performance.now();
+		run();
+		const elapsed = performance.now() - start;
+		if (i >= 0) {
+			samples.push(elapsed);
+		}
+	}
+	return percentiles(samples).median.toFixed(3);
+}
+
+function compression(rrweb: string, recount: string) {
+	const events: ReplayEvent[] = JSON.parse(recount);
+	const packed = encodeReplay(events);
+	deepStrictEqual(decodeReplay(packed), events);
+	const timeline = () => Array.from(extractTimeline(events));
+	deepStrictEqual(
+		Array.from(extractTimeline(decodeReplay(packed))),
+		timeline()
+	);
+	console.log(
+		"Catalog · median ms in Bun · trees and events already in memory"
+	);
+	console.table({
+		pack: medianMs(() => encodeReplay(events)),
+		unpack: medianMs(() => decodeReplay(packed)),
+		timeline: medianMs(timeline),
+	});
+
+	const input = Buffer.from(packed);
+	function measure(
+		encode: (data: Buffer) => Buffer,
+		decode: (data: Buffer) => Buffer
+	) {
+		const compressed = encode(input);
+		deepStrictEqual(decode(compressed), input);
+		return {
+			rrweb: encode(Buffer.from(rrweb)).length,
+			recount: encode(Buffer.from(recount)).length,
+			packed: compressed.length,
+			compress: medianMs(() => encode(input)),
+			decompress: medianMs(() => decode(compressed)),
+		};
+	}
+	console.log(
+		"Catalog · bytes · median compression and decompression ms on packed data"
+	);
+	console.table({
+		raw: {
+			rrweb: Buffer.byteLength(rrweb),
+			recount: Buffer.byteLength(recount),
+			packed: input.length,
+		},
+		gzip: measure(gzipSync, gunzipSync),
+		deflateRaw: measure(deflateRawSync, inflateRawSync),
+		brotli4: measure(
+			(data) =>
+				brotliCompressSync(data, {
+					params: { [constants.BROTLI_PARAM_QUALITY]: 4 },
+				}),
+			brotliDecompressSync
+		),
+		zstd3: measure(
+			(data) =>
+				zstdCompressSync(data, {
+					params: { [constants.ZSTD_c_compressionLevel]: 3 },
+				}),
+			zstdDecompressSync
+		),
+	});
+}
+
+async function playback(page: Page, recording: string) {
+	await page.goto("https://bench.test/");
+	await loadScript(page, "player");
+	await loadScript(page, "rrwebPlayer");
+	const times = await page.evaluate(async (events: ReplayEvent[]) => {
+		for (const [index, event] of events.entries()) {
+			event.timestamp = 100 + Math.max(0, index - 1) * 50;
+		}
+		const offsets = [0, 1250, 2500, 3750, 4999, 500, 4250, 1500];
+		const left = document.createElement("div");
+		const right = document.createElement("div");
+		document.body.append(left, right);
+		const rrweb = new window.rrwebPlayer(
+			events.map((event) => JSON.stringify(event)),
+			{
+				root: left,
+				unpackFn: JSON.parse,
+				mouseTail: false,
+				triggerFocus: false,
+				skipInactive: false,
+			}
+		);
+		const recount = window.player({ root: right, events });
+		const times: Record<"rrweb" | "recount", number[]> = {
+			rrweb: [],
+			recount: [],
+		};
+		const players = [
+			{
+				root: left,
+				seek: (at: number) => rrweb.pause(at + 1),
+				samples: times.rrweb,
+			},
+			{ root: right, seek: recount.seek, samples: times.recount },
+		];
+		try {
+			await new Promise((resolve) =>
+				requestAnimationFrame(() => requestAnimationFrame(resolve))
+			);
+			for (const { root, seek } of players) {
+				for (const at of offsets) {
+					seek(at);
+					const doc = root.querySelector("iframe")?.contentDocument;
+					if (
+						doc?.querySelectorAll("article").length !== 1000 ||
+						doc.querySelectorAll('[aria-disabled="true"]').length !==
+							Math.floor(at / 50) * 9 ||
+						doc.querySelector("strong")?.textContent !==
+							(at < 50 ? "$20" : "$10")
+					) {
+						throw new Error(`Incorrect catalog after seeking to ${at} ms`);
+					}
+				}
+			}
+			for (let round = -2; round < 15; round++) {
+				for (const { seek, samples } of players.reverse()) {
+					const start = performance.now();
+					for (const at of offsets) {
+						seek(at);
+					}
+					const elapsed = performance.now() - start;
+					if (round >= 0) {
+						samples.push(elapsed);
+					}
+				}
+			}
+			return times;
+		} finally {
+			rrweb.destroy();
+			recount.destroy();
+		}
+	}, JSON.parse(recording));
+	console.log("8 seeks on the same rrweb catalog recording · synchronous ms");
+	compareTimes(times);
+}
 
 async function mutationBench(page: Page, directory: string) {
 	const fixtures = new Bun.Glob("benchmark-dom-mutation*.html");
@@ -287,9 +462,7 @@ async function mutationBench(page: Page, directory: string) {
 			for (const name of round % 2 ? order : order.toReversed()) {
 				await page.goto("about:blank");
 				await page.setContent(html);
-				await page.addScriptTag({
-					content: `${scripts[name]}\nwindow.${name} = window.entry;`,
-				});
+				await loadScript(page, name);
 				const time = await page.evaluate(
 					async ({ name, incremental, mutation }) => {
 						const events: ReplayEvent[] = [];
@@ -392,7 +565,7 @@ console.table({
 	),
 });
 console.table(
-	(["dom", "headless", "timeline"] as const).map((entry) => {
+	(["dom", "headless", "timeline", "actions"] as const).map((entry) => {
 		const js = scripts[entry];
 		return { entry, minified: Buffer.byteLength(js), gzip: gzipBytes(js) };
 	})
@@ -429,21 +602,17 @@ try {
 		await page.evaluate(() => crossOriginIsolated),
 		"High-resolution timing requires an isolated page"
 	);
-	for (const name of ["recount", "rrweb"] as const) {
-		await page.addScriptTag({
-			content: `${scripts[name]}\nwindow.${name} = window.entry;`,
-		});
-	}
+	await loadScript(page, "recount");
+	await loadScript(page, "rrweb");
 	console.log(
 		"100 batches · 900 prices, 900 stock flags and 100 product replacements · ms"
 	);
+	let catalog = "";
 	for (const layout of ["end", "each"] as const) {
-		const { times, bytes } = await updates(page, layout);
+		const { times, recordings } = await updates(page, layout);
 		if (layout === "end") {
-			console.log(
-				"Raw captured JSON · first session including the snapshot · bytes"
-			);
-			console.table({ catalog: compare(bytes.rrweb, bytes.recount) });
+			catalog = recordings.rrweb;
+			compression(recordings.rrweb, recordings.recount);
 		}
 		console.log(
 			layout === "end"
@@ -458,19 +627,14 @@ try {
 		);
 	}
 	for (const rows of [100, 1000, 5000]) {
-		const { recount, rrweb } = await startup(page, rows);
-		const base = percentiles(rrweb);
-		const current = percentiles(recount);
 		console.log(`Startup in ms · ${rows} rows · baseline is rrweb`);
-		console.table({
-			median: compare(base.median, current.median),
-			p95: compare(base.p95, current.p95),
-		});
+		compareTimes(await startup(page, rows));
 	}
 	const directory = process.argv[2];
 	if (directory) {
 		await mutationBench(page, directory);
 	}
+	await playback(page, catalog);
 } finally {
 	await browser.close();
 }
