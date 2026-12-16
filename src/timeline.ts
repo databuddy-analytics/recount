@@ -38,6 +38,7 @@ const roles = new Set(
 		" "
 	)
 );
+const typeKeyword = /^[a-z-]+$/i;
 const fields = new Set(
 	"button checkbox color date datetime-local email file hidden image month number password radio range reset search submit tel text time url week".split(
 		" "
@@ -65,13 +66,14 @@ export function describeTarget(
 		target.role = role;
 	}
 	if (tag === "input" || tag === "button") {
-		const type = read("type");
-		target.type =
-			typeof type === "string" && fields.has(type)
-				? type
-				: tag === "input"
-					? "text"
-					: "submit";
+		const raw = read("type");
+		const type =
+			typeof raw === "string" && typeKeyword.test(raw) ? raw.toLowerCase() : "";
+		if (tag === "button") {
+			target.type = type === "button" || type === "reset" ? type : "submit";
+		} else {
+			target.type = fields.has(type) ? type : "text";
+		}
 	}
 	const label = read("data-replay-label");
 	if (
