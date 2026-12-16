@@ -1358,20 +1358,54 @@ test("class churn only replaces the snapshot when blocking actually changes", as
 				}
 			},
 		});
+		product.id = "private-order-id";
 		product.className = "row\trr-block active";
 		product.textContent = "private-order-number";
 		await Promise.resolve();
 		product.className = "busy rr-block";
 		await Promise.resolve();
 		product.className = "busy-rr-block";
+		product.removeAttribute("id");
 		product.textContent = "Arrived";
 		recorder.stop();
 		return frames;
 	});
 	expect(snapshots).toHaveLength(3);
 	expect(snapshots[0]).toContain("Pending");
-	expect(snapshots[1]).not.toContain("private-order-number");
+	expect(snapshots[1]).not.toContain("private-order-");
 	expect(snapshots[2]).toContain("Arrived");
+});
+
+test("a visible sibling cannot expose a control blocked during a pause", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const changes = await page.evaluate(async () => {
+		const button = document.querySelector("button");
+		const status = document.querySelector("p");
+		if (!(button && status)) {
+			throw new Error("Missing controls");
+		}
+		let active = true;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			active: () => active,
+			emit: (event) => events.push(event),
+		});
+		active = false;
+		button.className = "rr-block";
+		await Promise.resolve();
+		active = true;
+		status.id = "visible";
+		button.id = "private";
+		recorder.stop();
+		return events.flatMap((event) =>
+			event.type === 3 && event.data.source === 0
+				? event.data.attributes.map((change) => change.attributes.id)
+				: []
+		);
+	});
+	expect(changes).toEqual(["visible"]);
 });
 
 test("nested imports and late stylesheets replay offline in documents and shadows", async ({

@@ -53,11 +53,15 @@ function privateDisplay(node: Element) {
 	return isNumericDisplay(node.localName) && hasAncestor(node, PRIVATE);
 }
 
-function boundaryChanged(target: Element, name: string, old: string | null) {
+function boundaryChanged(
+	target: Element,
+	name: string,
+	old: string | null,
+	value: string | null
+) {
 	switch (name) {
 		case "class": {
-			const current =
-				Element.prototype.getAttribute.call(target, "class") ?? "";
+			const current = value ?? "";
 			if (!current.includes("rr-") && !old?.includes("rr-")) {
 				return false;
 			}
@@ -74,9 +78,7 @@ function boundaryChanged(target: Element, name: string, old: string | null) {
 		}
 		case "data-replay-unmask":
 		case "data-replay-block": {
-			return (
-				(old !== null) !== Element.prototype.hasAttribute.call(target, name)
-			);
+			return (old !== null) !== (value !== null);
 		}
 		default: {
 			return false;
@@ -697,7 +699,6 @@ function observeDocument(
 			if (name && isElement(target)) {
 				if (
 					ignoredAttribute(name) ||
-					!ids.has(target) ||
 					(name === "value" && privateDisplay(target)) ||
 					(config.recordInputs === false &&
 						(name === "value" || name === "checked") &&
@@ -713,13 +714,6 @@ function observeDocument(
 				const attrs = changed.get(target);
 				if (attrs && Object.prototype.hasOwnProperty.call(attrs, key)) {
 					continue;
-				}
-				if (
-					boundaryChanged(target, key, record.oldValue) &&
-					target.isConnected
-				) {
-					refresh();
-					return;
 				}
 				if (attrs) {
 					Object.defineProperty(attrs, key, {
@@ -776,6 +770,58 @@ function observeDocument(
 			}
 			return false;
 		}
+		let previousStyle: CSSStyleDeclaration | undefined;
+		let visibleParent: Node | null = null;
+		let attributeTargets: Map<number, Element> | undefined;
+		for (const [target, attributes] of changed) {
+			const id = ids.get(target);
+			if (!id) {
+				continue;
+			}
+			const added = hasAddedAncestor(target);
+			let change: AttributeMutation | undefined;
+			for (const key of Object.keys(attributes)) {
+				const value = elementMethods.getAttribute.call(target, key);
+				const old = attributes[key] ?? null;
+				if (boundaryChanged(target, key, old, value) && target.isConnected) {
+					refresh();
+					return;
+				}
+				if (added || unchangedAttribute(key, old, value)) {
+					Reflect.deleteProperty(attributes, key);
+					continue;
+				}
+				if (!change) {
+					const parent = composedParent(target);
+					if (
+						parent && parent === visibleParent
+							? elementMethods.matches.call(target, blocked)
+							: idFor(target) === undefined
+					) {
+						continue;
+					}
+					visibleParent = parent;
+					change = { id, attributes };
+					data.attributes.push(change);
+				}
+				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
+					(attributeTargets ??= new Map()).set(change.id, target);
+				}
+				if (key === "style" && value !== null && old !== null) {
+					previousStyle ??= doc.createElement("div").style;
+					change.attributes.style = styleChange(target, old, previousStyle);
+				} else {
+					change.attributes[key] = value;
+					if (
+						target.localName === "dialog" &&
+						key === "open" &&
+						value !== null
+					) {
+						change.attributes.rr_open_mode = dialogMode(target);
+					}
+				}
+			}
+		}
 		const inserted = new Set<Node>();
 		function recordInsertion(node: Node) {
 			const parent = node.parentNode;
@@ -819,57 +865,6 @@ function observeDocument(
 			const id = idFor(node);
 			if (id && id > 0 && !hasAddedAncestor(node)) {
 				data.texts.push({ id, value: serializeText(node, textPolicy(node)) });
-			}
-		}
-		let previousStyle: CSSStyleDeclaration | undefined;
-		let visibleParent: Node | null = null;
-		let attributeTargets: Map<number, Element> | undefined;
-		for (const [target, attributes] of changed) {
-			if (hasAddedAncestor(target)) {
-				continue;
-			}
-			let change: AttributeMutation | undefined;
-			for (const key of Object.keys(attributes)) {
-				const value = elementMethods.getAttribute.call(target, key);
-				if (unchangedAttribute(key, attributes[key], value)) {
-					Reflect.deleteProperty(attributes, key);
-					continue;
-				}
-				if (!change) {
-					const parent = composedParent(target);
-					const id =
-						parent && parent === visibleParent
-							? elementMethods.matches.call(target, blocked)
-								? undefined
-								: ids.get(target)
-							: idFor(target);
-					if (!id || id < 0) {
-						break;
-					}
-					visibleParent = parent;
-					change = { id, attributes };
-					data.attributes.push(change);
-				}
-				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
-					(attributeTargets ??= new Map()).set(change.id, target);
-				}
-				if (key === "style" && value !== null && attributes.style !== null) {
-					previousStyle ??= doc.createElement("div").style;
-					change.attributes.style = styleChange(
-						target,
-						attributes.style ?? null,
-						previousStyle
-					);
-				} else {
-					change.attributes[key] = value;
-					if (
-						target.localName === "dialog" &&
-						key === "open" &&
-						value !== null
-					) {
-						change.attributes.rr_open_mode = dialogMode(target);
-					}
-				}
 			}
 		}
 		if (
