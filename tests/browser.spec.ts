@@ -3867,10 +3867,73 @@ test("headless movement drains pending samples at stop and discards them at abor
 	expect(result).toEqual([[11, 31], [11]]);
 });
 
+test("a frame can cross origins and return without leaking content or raising page errors", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.route("**/frame/*", (route) => {
+		const { hostname, pathname } = new URL(route.request().url());
+		const content = hostname === "embed.example.test" ? "private" : pathname;
+		return route.fulfill({
+			contentType: "text/html",
+			body: `<p>Page ${content}</p>`,
+		});
+	});
+	const errors: string[] = [];
+	page.on("pageerror", (error) => errors.push(error.message));
+	const result = await page.evaluate(async () => {
+		const frame = document.createElement("iframe");
+		function navigate(url: string) {
+			return new Promise<void>((resolve) => {
+				frame.addEventListener("load", () => resolve(), { once: true });
+				frame.src = url;
+			});
+		}
+		const first = navigate("/frame/start");
+		document.body.append(frame);
+		await first;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+			recordIframes: true,
+			frameMessages: { ready: "ready", snapshot: "read" },
+			maskText: false,
+		});
+		const start = events.length - 1;
+		await navigate("https://embed.example.test/frame/other");
+		const away = events.length - 1;
+		await navigate("/frame/return");
+		recorder.stop();
+		for (const [i, event] of events.entries()) {
+			event.timestamp = i;
+		}
+		const root = document.createElement("aside");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		const pages = [start, away, player.duration].map((time) => {
+			player.seek(time);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			return doc?.querySelector("iframe")?.contentDocument?.querySelector("p")
+				?.textContent;
+		});
+		player.destroy();
+		return { pages, leaked: JSON.stringify(events).includes("Page private") };
+	});
+	expect(result.leaked).toBe(false);
+	expect(errors).toEqual([]);
+	expect(result.pages).toEqual([
+		"Page /frame/start",
+		undefined,
+		"Page /frame/return",
+	]);
+});
+
 test("a cooperating frame keeps sibling order, CSS declarations and action targets when its IDs collide with the host", async ({
 	page,
 }) => {
 	await loadApp(page);
+	const errors: string[] = [];
+	page.on("pageerror", (error) => errors.push(error.message));
 	const result = await page.evaluate(async () => {
 		const frame = document.createElement("iframe");
 		frame.sandbox.add("allow-scripts");
@@ -4005,6 +4068,7 @@ test("a cooperating frame keeps sibling order, CSS declarations and action targe
 		color: "rgb(0, 0, 255)",
 		leak: false,
 	});
+	expect(errors).toEqual([]);
 });
 
 test("a bad selection reports an error and the next event still renders", async ({

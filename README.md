@@ -13,20 +13,20 @@ npm install @databuddy/replay
 | `/headless` → `recordHeadless` | Live actions, form validation and errors | 10,503 B | 4,397 B |
 | `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 5,632 B | 2,511 B |
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,106 B | 626 B |
-| `/record` → `record` | Snapshots, DOM changes and interactions | 26,767 B | 10,486 B |
+| `/record` → `record` | Snapshots, DOM changes and interactions | 26,875 B | 10,535 B |
 | `/dom` → `recordDOM` | Snapshots and DOM changes only | 15,186 B | 6,360 B |
 | `/player` → `createPlayer` | Sandboxed playback and seeking | 17,943 B | 7,505 B |
 
 ## Benchmarks
 
-Against rrweb 2.4.0, Recount used **63.9% less recorder JavaScript**, started **2.74× faster** on 1,000 products and finished eight seeks **11.49× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
+Against rrweb 2.4.0, Recount used **63.8% less recorder JavaScript**, started **2.74× faster** on 1,000 products and finished eight seeks **11.49× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
 
 ### Browser JavaScript
 
 ```text
                                      Minified        Gzip
-Recorder · 63.9% fewer bytes · 2.77×
-Recount  ██▎                         26,767 B    10,486 B
+Recorder · 63.8% fewer bytes · 2.76×
+Recount  ██▎                         26,875 B    10,535 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
 Player · 93.6% fewer bytes · 15.61×
@@ -185,7 +185,7 @@ Call `recorder.snapshot()` for a fresh starting point, including when resuming c
 
 - `recordDOM` skips interaction listeners, field state, frame documents and dynamic stylesheet hooks.
 - The recorder inlines readable CSS imports and follows stylesheets that load after recording starts, including in open shadow trees. Use `recordStyles: "live"` for rules edited or deleted before startup. It reads every rule up front and resends a whole sheet when its style text changes. Set `recordStyles: false` to skip stylesheet observation.
-- `recordIframes: true` enables same-origin frames. Cross-origin frames require a cooperating child. Set `frameMessages` to its `ready` and `snapshot` message names. The child sends a full snapshot and masked updates over the transferred port.
+- `recordIframes: true` enables same-origin frames. When a frame navigates to another origin, playback clears the old page. To record the new page, set `frameMessages` to the cooperating child’s `ready` and `snapshot` message names. The child sends a full snapshot and masked updates over the transferred port.
 
 ### Privacy and controls
 

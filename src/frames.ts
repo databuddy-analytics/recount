@@ -22,6 +22,10 @@ export interface FrameMessages {
 	snapshot: string;
 }
 
+function sameOriginDocument(win: Window) {
+	return Object.getPrototypeOf(win) === null ? null : win.document;
+}
+
 function frameAttachment(parentId: number, node: SerializedNode): ReplayEvent {
 	return {
 		type: EVENT_INCREMENTAL_SNAPSHOT,
@@ -189,7 +193,7 @@ export function frameConnections({
 	function connect(frame: HTMLIFrameElement, origin = "*") {
 		closePort(frame);
 		const win = frame.contentWindow;
-		if (!messages || !win || frame.contentDocument || signal.aborted) {
+		if (!messages || !win || signal.aborted || sameOriginDocument(win)) {
 			return;
 		}
 		const id = idFor(frame);
@@ -226,16 +230,26 @@ export function frameConnections({
 			if (old) {
 				unwatch(old);
 			}
-			if (!frame.contentWindow) {
+			const win = frame.contentWindow;
+			if (!win) {
 				return;
 			}
-			closePort(frame);
-			const doc = frame.contentDocument;
+			const doc = sameOriginDocument(win);
 			frameDocs.set(frame, doc);
 			if (!doc) {
+				if (old || ports.has(frame)) {
+					emit(
+						frameAttachment(id, {
+							type: NODE_DOCUMENT,
+							id: nextId(),
+							childNodes: [],
+						})
+					);
+				}
 				connect(frame);
 				return;
 			}
+			closePort(frame);
 			const snap = capture(doc);
 			if (snap) {
 				emit(frameAttachment(id, snap), doc.baseURI);
