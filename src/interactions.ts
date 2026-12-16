@@ -322,10 +322,8 @@ function batchMotion(
 	return sampleMotion(
 		signal,
 		(sample) => {
-			if (idFor(sample.target) === sample.id) {
-				samples.push(sample);
-				batch.schedule();
-			}
+			samples.push(sample);
+			batch.schedule();
 		},
 		batch.flush
 	);

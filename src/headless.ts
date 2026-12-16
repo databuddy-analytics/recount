@@ -105,16 +105,17 @@ function observeForms(
 			});
 			return;
 		}
-		const duplicate = editing === nodeId;
-		editing = event.type === "input" ? nodeId : undefined;
-		if (duplicate) {
-			return;
-		}
 		const checked =
 			field instanceof HTMLInputElement &&
 			(field.type === "checkbox" || field.type === "radio")
 				? field.checked
 				: undefined;
+		const duplicate =
+			editing === nodeId && (checked === undefined || event.type === "change");
+		editing = event.type === "input" ? nodeId : undefined;
+		if (duplicate) {
+			return;
+		}
 		send({
 			kind: "input",
 			nodeId,

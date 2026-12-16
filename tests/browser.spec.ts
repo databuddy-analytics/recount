@@ -2201,6 +2201,34 @@ test("queued movement respects privacy, source changes and page exit", async ({
 	]);
 });
 
+test("a hover menu can disappear before the final pointer sample is due", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	const path = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		const menu = document.createElement("nav");
+		document.body.append(menu);
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		for (const clientX of [10, 30]) {
+			menu.dispatchEvent(
+				new PointerEvent("pointermove", { bubbles: true, clientX })
+			);
+		}
+		menu.remove();
+		await Promise.resolve();
+		recorder.stop();
+		return events.flatMap(({ data }) =>
+			"positions" in data ? data.positions.map(({ x }) => x) : []
+		);
+	});
+	expect(path).toEqual([10, 30]);
+});
+
 test("snapshot preserves outstanding moves and a frame change starts a new path", async ({
 	page,
 }) => {
@@ -3558,6 +3586,32 @@ test("headless recording respects shadow boundaries, live blocks, consent, abort
 		{ kind: "page" },
 		{ kind: "click", target: { label: "continue" }, userTriggered: false },
 	]);
+});
+
+test("headless capture preserves every checkbox toggle across a shadow boundary", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const toggles = await page.evaluate(() => {
+		const host = document.createElement("section");
+		document.body.append(host);
+		const box = document.createElement("input");
+		box.type = "checkbox";
+		host.attachShadow({ mode: "open" }).append(box);
+		const log: TimelineEvent[] = [];
+		const recorder = window.replayApp.recordHeadless({
+			emit: (event) => log.push(event),
+		});
+		box.click();
+		box.click();
+		document.body.append(box);
+		box.click();
+		recorder.stop();
+		return log.flatMap((event) =>
+			event.kind === "input" ? [event.checked] : []
+		);
+	});
+	expect(toggles).toEqual([true, false, true]);
 });
 
 test("a failure while recording page changes stops the recorder and reaches onError once", async ({
