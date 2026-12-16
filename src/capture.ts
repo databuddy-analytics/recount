@@ -7,6 +7,7 @@ import {
 	MASK_CLASS,
 	composedParent,
 	observeMethod,
+	recordingGuard,
 } from "./observers";
 import {
 	EVENT_FULL_SNAPSHOT,
@@ -194,7 +195,7 @@ export function startRecording(
 	let stopped = false;
 	let drain: ((replacing?: boolean) => void) | undefined;
 	const { signal } = config;
-	const active = () => !stopped && (config.active?.() ?? true);
+	const active = recordingGuard(config, () => stopped, fail);
 	function disconnect() {
 		drain = undefined;
 		stopped = true;
@@ -219,17 +220,20 @@ export function startRecording(
 		}
 	}
 	function snapshot() {
-		if (!active() || config.beforeSnapshot?.() === false || stopped) {
+		if (!active()) {
 			return;
 		}
-		drain?.(true);
-		if (stopped) {
-			return;
-		}
-		current?.abort();
-		const controller = new AbortController();
-		current = controller;
 		try {
+			if (config.beforeSnapshot?.() === false || stopped) {
+				return;
+			}
+			drain?.(true);
+			if (stopped) {
+				return;
+			}
+			current?.abort();
+			const controller = new AbortController();
+			current = controller;
 			const flush = observeDocument(
 				config,
 				observers,
@@ -308,7 +312,7 @@ function observeDocument(
 				maskDisplayValues: config.maskDisplayValues,
 				maskPath: config.maskPath,
 			});
-			if (clean) {
+			if (clean && !signal.aborted) {
 				config.emit(clean);
 			}
 		} catch (error) {
@@ -928,11 +932,15 @@ function observeDocument(
 		});
 		const flushInteractions = observers.interactions?.(
 			root,
-			idFor,
+			config.active ? (node) => (active() ? idFor(node) : undefined) : idFor,
 			emit,
 			local,
 			config
 		);
+		if (signal.aborted) {
+			controller.abort();
+			return;
+		}
 		roots.set(root, { controller, observer, flushInteractions });
 		const win = doc.defaultView;
 		if (!isShadowRoot(root) && win) {

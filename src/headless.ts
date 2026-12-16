@@ -5,6 +5,7 @@ import {
 	composedParent,
 	hasAncestor,
 	observeMethod,
+	recordingGuard,
 } from "./observers";
 import { observeActivity } from "./interactions";
 import { cleanReplayUrl } from "./privacy";
@@ -179,17 +180,7 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 		config.onError(error);
 	}
 	let path: string | undefined;
-	function active() {
-		if (local.aborted) {
-			return false;
-		}
-		try {
-			return (config.active?.() ?? true) && !local.aborted;
-		} catch (error) {
-			fail(error);
-			return false;
-		}
-	}
+	const active = recordingGuard(config, () => local.aborted, fail);
 	function idFor(node: Node) {
 		if (!active() || !node.isConnected || hasAncestor(node, BLOCKED)) {
 			return;

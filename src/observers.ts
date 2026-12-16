@@ -1,6 +1,25 @@
 export const BLOCK_CLASS = /(?:^|[\t\n\f\r ])rr-block(?:$|[\t\n\f\r ])/;
 export const MASK_CLASS = /(?:^|[\t\n\f\r ])rr-mask(?:$|[\t\n\f\r ])/;
 export const BLOCKED = "[data-replay-block],.rr-block";
+
+export function recordingGuard(
+	config: { active?: () => boolean },
+	stopped: () => boolean,
+	fail: (error: unknown) => void
+) {
+	return () => {
+		if (stopped()) {
+			return false;
+		}
+		try {
+			return (config.active?.() ?? true) && !stopped();
+		} catch (error) {
+			fail(error);
+			return false;
+		}
+	};
+}
+
 export function isElement(node: Node): node is Element {
 	return node.nodeType === 1;
 }

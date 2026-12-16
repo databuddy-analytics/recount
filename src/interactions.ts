@@ -493,9 +493,7 @@ export function observeInteractions(
 	const capture: Capture = {
 		view,
 		options,
-		idFor: config.active
-			? (target) => (config.active?.() ? idFor(target) : undefined)
-			: idFor,
+		idFor,
 		send(data) {
 			capture.motion?.flush();
 			send(data);

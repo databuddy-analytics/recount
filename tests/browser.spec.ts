@@ -3626,6 +3626,90 @@ test("headless capture preserves every checkbox toggle across a shadow boundary"
 	expect(toggles).toEqual([true, false, true]);
 });
 
+test("aborting while masking a URL suppresses the event being prepared", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const controller = new AbortController();
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			signal: controller.signal,
+			emit: (event) => events.push(event),
+			maskPath(path) {
+				controller.abort();
+				return path;
+			},
+		});
+		recorder.snapshot();
+		recorder.stop();
+		return { aborted: controller.signal.aborted, events };
+	});
+	expect(result).toEqual({ aborted: true, events: [] });
+});
+
+test("a failed consent check on an interaction stops capture and reports once", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const errors: string[] = [];
+		const events: ReplayEvent[] = [];
+		let failing = false;
+		const recorder = window.replayApp.record({
+			active() {
+				if (failing) {
+					throw new Error("consent unavailable");
+				}
+				return true;
+			},
+			emit: (event) => events.push(event),
+			onError: (error) => errors.push(String(error)),
+		});
+		const initial = events.length;
+		failing = true;
+		document.querySelector("button")?.click();
+		failing = false;
+		document.querySelector("button")?.click();
+		recorder.snapshot();
+		recorder.stop();
+		return { errors, after: events.length - initial };
+	});
+	expect(result).toEqual({ errors: ["Error: consent unavailable"], after: 0 });
+});
+
+test("a snapshot veto keeps the observer, but a failing hook releases it", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		let snapshots = 0;
+		const errors: string[] = [];
+		const events: number[] = [];
+		const recorder = window.replayApp.recordDOM({
+			beforeSnapshot() {
+				if (++snapshots > 2) {
+					throw new Error("quota unavailable");
+				}
+				return snapshots === 1;
+			},
+			emit: (event) => events.push(event.type),
+			onError: (error) => errors.push(String(error)),
+		});
+		recorder.snapshot();
+		document.body.append("before");
+		await Promise.resolve();
+		recorder.snapshot();
+		document.body.append("after");
+		recorder.stop();
+		return { errors, events };
+	});
+	expect(result).toEqual({
+		errors: ["Error: quota unavailable"],
+		events: [4, 2, 3],
+	});
+});
+
 test("a failure while recording page changes stops the recorder and reaches onError once", async ({
 	page,
 }) => {
