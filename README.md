@@ -153,15 +153,29 @@ Use fixed public names in `data-replay-label`. A click on a button icon identifi
 
 ### Read a visual recording without a browser
 
+In [Databuddy’s checkout demo](https://www.databuddy.cc/blog/recount-vs-rrweb), the shopper clicks button 181 twice. At 6.25 seconds its label is `add-to-bag`. At 8 seconds it’s `view-bag`. The timeline follows the label change, so an agent can distinguish the two actions without rendering the page.
+
 ```ts
 import { readReplayFile } from "@databuddy/replay/codec";
 import { extractTimeline } from "@databuddy/replay/headless";
 
 const events = await readReplayFile(file);
+const clicks = [];
 for (const event of extractTimeline(events)) {
-  if (event.kind === "click") console.log(event.offsetMs, event.target);
+  if (event.kind === "click") {
+    clicks.push([event.offsetMs, event.target?.label, event.nodeId]);
+  }
 }
+console.log(JSON.stringify(clicks));
 ```
+
+| Checkout data sent to the agent | JSON bytes | Tokens |
+| --- | ---: | ---: |
+| All 116 decoded events | 49,621 | 18,028 |
+| 78 timeline entries, including 11 clicks and 12 input events | 10,064 | 3,091 |
+| Time, label and node ID for all 11 clicks | 295 | 98 |
+
+We counted `JSON.stringify` output with `tiktoken` 1.0.22 and `o200k_base`, excluding prompt text. The timeline used **82.9% fewer tokens** on this recording. The click list leaves out other actions and page changes.
 
 Pass one continuous iterable in capture order in Node, Bun or a worker. The reader follows node IDs, control state and edit counts across snapshots. Unknown targets keep their IDs. It omits text, values, styles and custom payloads. Live-only signals such as validation failures cannot be reconstructed.
 
