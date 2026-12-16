@@ -54,6 +54,7 @@ const attributes = [
 	"aria-invalid",
 ] as const;
 type Attribute = (typeof attributes)[number];
+const targetAttributes: ReadonlySet<string> = new Set(attributes);
 
 export function describeTarget(
 	name: string,
@@ -234,29 +235,34 @@ export function movement(
 }
 
 interface Entry {
-	parent?: number;
+	parent?: Entry;
 	children?: Set<number>;
-	name?: string;
-	attrs?: Partial<Record<Attribute, unknown>>;
+	name?: string | null;
+	attrs?: Record<string, unknown>;
 	blocked?: boolean;
 	blockClass?: boolean;
 }
 
 function targetIndex() {
 	const nodes = new Map<number, Entry>();
+
+	function entryFor(id: number) {
+		let entry = nodes.get(id);
+		if (!entry) {
+			entry = {};
+			nodes.set(id, entry);
+		}
+		return entry;
+	}
+
 	function remove(id: number) {
+		nodes.get(id)?.parent?.children?.delete(id);
 		const pending = [id];
 		for (let key = pending.pop(); key !== undefined; key = pending.pop()) {
-			const entry = nodes.get(key);
-			if (!entry) {
-				continue;
-			}
+			const children = nodes.get(key)?.children;
 			nodes.delete(key);
-			if (entry.parent !== undefined) {
-				nodes.get(entry.parent)?.children?.delete(key);
-			}
-			if (entry.children) {
-				for (const child of entry.children) {
+			if (children) {
+				for (const child of children) {
 					pending.push(child);
 				}
 			}
@@ -268,59 +274,55 @@ function targetIndex() {
 		if (!node) {
 			return;
 		}
-		if (changes["data-replay-block"] !== undefined) {
-			node.blocked = changes["data-replay-block"] !== null;
-		}
-		if (changes.class !== undefined) {
-			node.blockClass =
-				typeof changes.class === "string" && BLOCK_CLASS.test(changes.class);
-		}
-		for (const name of attributes) {
-			if (changes[name] !== undefined) {
+		for (const name of Object.keys(changes)) {
+			const value = changes[name];
+			if (name === "data-replay-block") {
+				node.blocked = value != null;
+			} else if (name === "class") {
+				node.blockClass = typeof value === "string" && BLOCK_CLASS.test(value);
+			} else if (targetAttributes.has(name)) {
 				node.attrs ??= {};
-				node.attrs[name] = changes[name];
+				node.attrs[name] = value;
 			}
 		}
 	}
 
-	function add(node: SerializedNode, parent?: number) {
+	function add(node: SerializedNode, parentId?: number) {
+		if (!("childNodes" in node)) {
+			return;
+		}
+		const parent = parentId === undefined ? undefined : entryFor(parentId);
+		if (node.type === NodeType.Document && parent?.children) {
+			for (const id of parent.children) {
+				if (nodes.get(id)?.name === null) {
+					remove(id);
+				}
+			}
+		}
 		const pending = [{ node, parent }];
 		for (let next = pending.pop(); next; next = pending.pop()) {
-			const { node: child, parent: parentId } = next;
-			if (!("childNodes" in child)) {
-				continue;
-			}
-			const entry: Entry = {
-				parent: parentId,
-				name: child.type === NodeType.Element ? child.tagName : "",
-			};
-			const previous = nodes.get(child.id);
-			if (previous?.name === undefined) {
-				entry.children = previous?.children;
-			} else {
+			const { node: child, parent: owner } = next;
+			let entry = entryFor(child.id);
+			if (entry.name !== undefined) {
 				remove(child.id);
+				entry = entryFor(child.id);
 			}
-			nodes.set(child.id, entry);
-			if (parentId !== undefined) {
-				let owner = nodes.get(parentId);
-				if (!owner) {
-					owner = {};
-					nodes.set(parentId, owner);
-				}
+			entry.parent = owner;
+			entry.name = child.type === NodeType.Element ? child.tagName : null;
+			if (owner) {
 				(owner.children ??= new Set()).add(child.id);
 			}
 			if (child.type === NodeType.Element && child.attributes) {
 				update(child.id, child.attributes);
 			}
 			for (const item of child.childNodes) {
-				pending.push({ node: item, parent: child.id });
+				if ("childNodes" in item) {
+					pending.push({ node: item, parent: entry });
+				}
 			}
 		}
 	}
 
-	function parent(entry: Entry) {
-		return entry.parent === undefined ? undefined : nodes.get(entry.parent);
-	}
 	function describe(entry: Entry) {
 		return entry.name
 			? describeTarget(entry.name, (key) => entry.attrs?.[key])
@@ -329,7 +331,7 @@ function targetIndex() {
 	function resolve(id: number) {
 		const start = nodes.get(id);
 		let depth = 0;
-		for (let entry = start; entry; entry = parent(entry)) {
+		for (let entry = start; entry; entry = entry.parent) {
 			if (++depth > nodes.size) {
 				throw new TypeError("Cyclic recording hierarchy");
 			}
@@ -337,7 +339,7 @@ function targetIndex() {
 				return null;
 			}
 		}
-		return nearestControl(start, parent, describe);
+		return nearestControl(start, (entry) => entry.parent, describe);
 	}
 	return { add, remove, update, resolve };
 }

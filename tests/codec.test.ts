@@ -740,6 +740,56 @@ test("a timeline honors blocked ancestors added out of order and expires the ent
 	]);
 });
 
+test("a frame navigation retires the previous document's action targets", () => {
+	const attach = (id: number, label: string): ReplayEvent => ({
+		type: 3,
+		timestamp: 100 + id,
+		data: {
+			source: 0,
+			isAttachIframe: true,
+			texts: [],
+			attributes: [],
+			removes: [],
+			adds: [
+				{
+					parentId: 2,
+					nextId: null,
+					node: {
+						id,
+						type: 0,
+						childNodes: [
+							{
+								type: 2,
+								id: id + 1,
+								tagName: "button",
+								attributes: { "data-replay-label": label },
+								childNodes: [],
+							},
+						],
+					},
+				},
+			],
+		},
+	});
+	const click = (id: number): ReplayEvent => ({
+		type: 3,
+		timestamp: 110,
+		data: { source: 2, type: 2, id },
+	});
+	const events = [
+		snapshot({ type: 2, id: 2, tagName: "iframe", childNodes: [] }),
+		attach(3, "authorize"),
+		click(4),
+		attach(11, "confirm"),
+		click(4),
+		click(12),
+	];
+	const labels = [...extractTimeline(events)].flatMap((event) =>
+		event.kind === "click" ? [event.target?.label] : []
+	);
+	expect(labels).toEqual(["authorize", undefined, "confirm"]);
+});
+
 test("archived motion uses per-point offsets, preserves the action clock and stays opt-in", () => {
 	const events: ReplayEvent[] = [
 		snapshot({ type: 0, id: 1, childNodes: [] }),
