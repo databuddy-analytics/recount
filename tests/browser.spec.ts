@@ -1959,7 +1959,9 @@ test("lone scrolls glide in and land on the recorded offset at the recorded time
 			events: track,
 		});
 		const doc = document.querySelector("iframe")?.contentDocument;
-		const results = [0, 100, 250, 400, 700, 850, 925, 1000, 850].map((t) => {
+		const results = [
+			0, 100, 250, 400, 700, 850, 925, 1000, 850, 600, 850, 700,
+		].map((t) => {
 			player.seek(t);
 			return [".first", ".second"].map((selector) =>
 				Math.round(doc?.querySelector(selector)?.scrollTop ?? -1)
@@ -1978,6 +1980,9 @@ test("lone scrolls glide in and land on the recorded offset at the recorded time
 		[270, 470],
 		[320, 520],
 		[160, 360],
+		[0, 200],
+		[160, 360],
+		[0, 200],
 	]);
 });
 

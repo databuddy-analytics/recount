@@ -60,6 +60,7 @@ export function createPlaybackEngine(
 	>;
 	const motion = new Map<number | "pointer", Sample>();
 	const scrollGlide = 300;
+	const gliding = new Set<number>();
 	const settledScrolls = new Map<
 		number,
 		{ x: number; y: number; at: number }
@@ -337,6 +338,7 @@ export function createPlaybackEngine(
 	}
 
 	function glideIntoScrolls() {
+		gliding.clear();
 		const seen = new Set<number>();
 		for (let i = cursor; i < events.length; i++) {
 			const next = events[i];
@@ -370,6 +372,7 @@ export function createPlaybackEngine(
 			}
 			const t = (position - begin) / (at - begin);
 			const eased = t * t * (3 - 2 * t);
+			gliding.add(id);
 			screen.move(true, {
 				id,
 				x: from.x + (x - from.x) * eased,
@@ -417,6 +420,14 @@ export function createPlaybackEngine(
 			const opening = events[cursor++];
 			if (opening) {
 				apply(opening);
+			}
+		} else if (at < position) {
+			// A rewind can leave a glide without crossing a recorded scroll.
+			for (const id of gliding) {
+				const from = settledScrolls.get(id);
+				if (from) {
+					screen.move(true, { id, x: from.x, y: from.y });
+				}
 			}
 		}
 		nextInteraction = upperBound(interactions, at, (ms) => ms);
