@@ -1,10 +1,10 @@
+import { isMovement, type Movement } from "./actions";
 import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
 	EVENT_META,
 	SOURCE_DRAG,
 	SOURCE_MOUSE_INTERACTION,
-	SOURCE_MOUSE_MOVE,
 	SOURCE_MUTATION,
 	SOURCE_SCROLL,
 	SOURCE_TOUCH_MOVE,
@@ -14,7 +14,6 @@ import {
 	pointerInterval,
 	scrollInterval,
 	type ReplayEvent,
-	type IncrementalData,
 	type Viewport,
 } from "./events";
 import { createReplayRenderer, type RenderOptions } from "./renderer";
@@ -54,7 +53,6 @@ export function createPlaybackEngine(
 	let lastTick = 0;
 	let skipSpeed = 0;
 	let nextInteraction = 0;
-	type Movement = Extract<IncrementalData, { positions: unknown }>;
 	let pointer: { data: Movement; at: number } | undefined;
 	const scrollGlide = 300;
 	const gliding = new Set<number>();
@@ -66,15 +64,6 @@ export function createPlaybackEngine(
 
 	function time(event: ReplayEvent) {
 		return event.timestamp - start;
-	}
-
-	function isMovement(data: IncrementalData): data is Movement {
-		return (
-			(data.source === SOURCE_MOUSE_MOVE ||
-				data.source === SOURCE_TOUCH_MOVE ||
-				data.source === SOURCE_DRAG) &&
-			Array.isArray(data.positions)
-		);
 	}
 
 	let earliestDelayed = Infinity;

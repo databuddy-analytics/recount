@@ -1,6 +1,8 @@
 import { BLOCK_CLASS } from "./observers";
 import {
 	discreteAction,
+	isMovement,
+	type Movement,
 	type MediaKind,
 	type PointerKind,
 	replayClock,
@@ -237,7 +239,7 @@ export function activity(
 }
 
 export function movement(
-	data: Extract<IncrementalData, { positions: unknown }>,
+	data: Movement,
 	point: (typeof data.positions)[number],
 	target?: ActionTarget
 ): Activity {
@@ -415,7 +417,7 @@ export function* extractTimeline(
 			continue;
 		}
 
-		if ("positions" in data) {
+		if (isMovement(data)) {
 			if (!options.recordMovement) {
 				continue;
 			}

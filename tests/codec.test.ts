@@ -413,6 +413,7 @@ describe("compact replay files", () => {
 			y: 2,
 			id: 3,
 			extra: "retain",
+			positions: [{ timeOffset: 5000 }],
 		};
 		const extension = {
 			type: EventType.IncrementalSnapshot,
@@ -425,7 +426,16 @@ describe("compact replay files", () => {
 			{ type: 3, timestamp: 991, data },
 			{ type: 3, timestamp: 1000, data: { source: 3, x: 1, y: 0, id: 2 } },
 		];
-		expect(decodeReplay(encodeReplay(events))).toEqual(events);
+		const decoded = decodeReplay(encodeReplay(events));
+		expect(decoded).toEqual(events);
+		for (const recordMovement of [true, false]) {
+			const actions = [...extractTimeline(decoded, { recordMovement })];
+			expect(actions.map(({ kind, offsetMs }) => [kind, offsetMs])).toEqual([
+				["scroll", 0],
+				["scroll", 2],
+				["scroll", 11],
+			]);
+		}
 	});
 	test("preserves fractional motion when a delta cannot represent the next number exactly", () => {
 		const events: ReplayEvent[] = [1e12, 0.123456789, -1.025].map(

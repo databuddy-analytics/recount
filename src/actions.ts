@@ -18,11 +18,32 @@ import {
 	MOUSE_TOUCH_END,
 	MOUSE_TOUCH_START,
 	MOUSE_UP,
+	SOURCE_DRAG,
 	SOURCE_INPUT,
+	SOURCE_MOUSE_MOVE,
+	SOURCE_TOUCH_MOVE,
 	SOURCE_MEDIA_INTERACTION,
 	SOURCE_MOUSE_INTERACTION,
 } from "./codes";
 import type { IncrementalData, ReplayEvent } from "./events";
+
+export type Movement = Extract<IncrementalData, { positions: unknown }>;
+
+export function isPointerSource(source: unknown): source is Movement["source"] {
+	return (
+		source === SOURCE_MOUSE_MOVE ||
+		source === SOURCE_DRAG ||
+		source === SOURCE_TOUCH_MOVE
+	);
+}
+
+export function isMovement(data: IncrementalData): data is Movement {
+	return (
+		"positions" in data &&
+		isPointerSource(data.source) &&
+		Array.isArray(data.positions)
+	);
+}
 
 export const pointerActions = {
 	[MOUSE_DOWN]: "pointerDown",
@@ -92,11 +113,7 @@ export function replayClock() {
 		if (event.type === EVENT_FULL_SNAPSHOT) {
 			snapshot = offsetMs;
 		}
-		if (
-			event.type === EVENT_INCREMENTAL_SNAPSHOT &&
-			"positions" in event.data &&
-			Array.isArray(event.data.positions)
-		) {
+		if (event.type === EVENT_INCREMENTAL_SNAPSHOT && isMovement(event.data)) {
 			for (const point of event.data.positions) {
 				offsetMs = Math.max(offsetMs, at + (point.timeOffset || 0));
 			}

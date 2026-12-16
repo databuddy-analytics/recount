@@ -1,3 +1,4 @@
+import { isMovement } from "./actions";
 import { reasons } from "./codes";
 import {
 	BLOCKED,
@@ -288,7 +289,7 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 				idFor,
 				send(data, node, trusted) {
 					const target = node && controlFor(node);
-					if ("positions" in data) {
+					if (isMovement(data)) {
 						for (const point of data.positions) {
 							send(movement(data, point, target));
 						}

@@ -1,3 +1,4 @@
+import type { Movement } from "./actions";
 import { observeSetter } from "./observers";
 import {
 	EVENT_INCREMENTAL_SNAPSHOT,
@@ -92,11 +93,10 @@ const media = {
 	ratechange: MEDIA_RATE_CHANGE,
 } as const;
 
-type Motion = Extract<IncrementalData, { positions: unknown }>;
 interface PointerSample {
 	target: Node;
 	id: number;
-	source: Motion["source"];
+	source: Movement["source"];
 	x: number;
 	y: number;
 	trusted: boolean;
@@ -274,7 +274,7 @@ function sampleMotion(
 	flushBatch?: () => void
 ) {
 	let pending: PointerSample | undefined;
-	let previousSource: Motion["source"] | undefined;
+	let previousSource: Movement["source"] | undefined;
 	const movement = sampleChanges(pointerInterval, signal, () => {
 		const sample = pending;
 		pending = undefined;
@@ -302,12 +302,12 @@ function sampleMotion(
 function batchMotion(
 	signal: AbortSignal,
 	idFor: Capture["idFor"],
-	send: (data: Motion, timestamp: number) => void
+	send: (data: Movement, timestamp: number) => void
 ) {
 	let samples: PointerSample[] = [];
 	const batch = sampleChanges(500, signal, () => {
 		const timestamp = Date.now();
-		const positions: Motion["positions"] = [];
+		const positions: Movement["positions"] = [];
 		const first = samples[0];
 		for (const { x, y, id, target, at } of samples) {
 			if (!target.isConnected || idFor(target) === id) {

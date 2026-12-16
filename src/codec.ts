@@ -1,3 +1,4 @@
+import { isMovement, isPointerSource, type Movement } from "./actions";
 import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
@@ -6,11 +7,8 @@ import {
 	NODE_DOCUMENT_TYPE,
 	NODE_ELEMENT,
 	NODE_TEXT,
-	SOURCE_DRAG,
-	SOURCE_MOUSE_MOVE,
 	SOURCE_MUTATION,
 	SOURCE_SCROLL,
-	SOURCE_TOUCH_MOVE,
 	SNAPSHOT,
 	INCREMENTAL,
 } from "./codes";
@@ -44,10 +42,7 @@ type Add =
 type Remove =
 	| MutationData["removes"][number]
 	| [idDelta: number, parentId: number];
-type PointerSource =
-	| typeof SOURCE_MOUSE_MOVE
-	| typeof SOURCE_DRAG
-	| typeof SOURCE_TOUCH_MOVE;
+type PointerSource = Movement["source"];
 type Motion = PointerSource | typeof SOURCE_SCROLL;
 type PackedPoint = [id: number, x: number, y: number, timeOffset: number];
 type MotionColumns = [
@@ -421,14 +416,6 @@ function unpackMutation(row: PackedMutation, counter: Counter) {
 	return data;
 }
 
-function isPointerSource(source: unknown): source is PointerSource {
-	return (
-		source === SOURCE_MOUSE_MOVE ||
-		source === SOURCE_DRAG ||
-		source === SOURCE_TOUCH_MOVE
-	);
-}
-
 export function encodeReplay(events: readonly ReplayEvent[]): string {
 	let time = 0;
 	const counter: Counter = { value: 0 };
@@ -478,11 +465,7 @@ export function encodeReplay(events: readonly ReplayEvent[]): string {
 			}
 			point = data;
 		} else {
-			if (
-				!("positions" in data) ||
-				!isPointerSource(data.source) ||
-				!hasFieldCount(data, 2)
-			) {
+			if (!isMovement(data) || !hasFieldCount(data, 2)) {
 				return [dt, INCREMENTAL, data];
 			}
 			const { positions } = data;
