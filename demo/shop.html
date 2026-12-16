@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Sample shop</title>
+		<style>
+			* {
+				box-sizing: border-box;
+			}
+			body {
+				margin: 0;
+				font:
+					15px/1.5 system-ui,
+					sans-serif;
+				color: #1c1c21;
+				background: #fafaf9;
+			}
+			header {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+				padding: 14px 20px;
+				border-bottom: 1px solid #e7e5e4;
+				background: #fff;
+			}
+			main {
+				padding: 20px;
+				display: grid;
+				gap: 20px;
+			}
+			.products {
+				display: grid;
+				grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+				gap: 12px;
+			}
+			.product {
+				background: #fff;
+				border: 1px solid #e7e5e4;
+				border-radius: 10px;
+				padding: 14px;
+				display: grid;
+				gap: 8px;
+			}
+			.swatch {
+				height: 56px;
+				border-radius: 6px;
+			}
+			button {
+				font: inherit;
+				border: 0;
+				border-radius: 8px;
+				padding: 8px 12px;
+				background: #1c1c21;
+				color: #fff;
+				cursor: pointer;
+			}
+			button:hover {
+				background: #3f3f46;
+			}
+			form {
+				background: #fff;
+				border: 1px solid #e7e5e4;
+				border-radius: 10px;
+				padding: 16px;
+				display: grid;
+				gap: 10px;
+			}
+			label {
+				display: grid;
+				gap: 4px;
+			}
+			label.inline {
+				display: flex;
+				gap: 8px;
+				align-items: center;
+			}
+			input[type="email"],
+			input[type="text"] {
+				font: inherit;
+				padding: 8px 10px;
+				border: 1px solid #d6d3d1;
+				border-radius: 8px;
+			}
+			.notice {
+				margin: 0;
+				color: #b45309;
+			}
+		</style>
+	</head>
+	<body>
+		<header data-replay-unmask>
+			<strong>Offcut</strong>
+			<span>Bag: <b id="count">0</b></span>
+		</header>
+		<main>
+			<section class="products" data-replay-unmask>
+				<article class="product">
+					<div class="swatch" style="background: #f59e0b"></div>
+					Desk lamp
+					<button type="button" data-replay-label="add-lamp">Add</button>
+				</article>
+				<article class="product">
+					<div class="swatch" style="background: #ef4444"></div>
+					Wool throw
+					<button type="button" data-replay-label="add-throw">Add</button>
+				</article>
+				<article class="product">
+					<div class="swatch" style="background: #0ea5e9"></div>
+					Ceramic mug
+					<button type="button" data-replay-label="add-mug">Add</button>
+				</article>
+			</section>
+			<form id="checkout" data-replay-unmask>
+				<strong>Checkout</strong>
+				<label>
+					Email
+					<input
+						type="email"
+						name="email"
+						required
+						placeholder="you@example.com"
+					/>
+				</label>
+				<label>
+					Discount code
+					<input type="text" name="code" />
+				</label>
+				<label class="inline"
+					><input type="checkbox" name="gift" />Gift wrap</label
+				>
+				<button data-replay-label="pay">Pay</button>
+				<p class="notice" id="notice" hidden>That code has expired.</p>
+			</form>
+		</main>
+		<script type="module" src="./shop.js"></script>
+	</body>
+</html>

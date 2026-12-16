@@ -14,7 +14,8 @@ Report security problems privately as described in [SECURITY.md](SECURITY.md), n
 2. Add a test that fails without your change. Unit tests live in `tests/*.test.ts` and run with `bun run test`. Recording and playback behaviour belongs in `tests/browser.spec.ts`, which runs in Chromium, Firefox and WebKit with `bun run test:browser`.
 3. Run `bun run lint`, `bun run check-types`, `bun run test` and `bun run test:browser`. CI runs the same commands on every pull request.
 4. If the change affects size or speed, run `bun run bench` before and after and put both results in the pull request.
-5. Open a pull request that says what changed and why.
+5. To try a change by hand, run `bun run demo` and serve `_site` with any static server, for example `bunx serve _site`.
+6. Open a pull request that says what changed and why.
 
 Keep the package free of runtime dependencies. Changes to the file format also update [format/README.md](format/README.md), the schema and `format/vectors.json`.
 

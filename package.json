@@ -43,7 +43,8 @@
     "test": "bun test --randomize tests --path-ignore-patterns='**/*.spec.ts'",
     "test:browser": "bun run build && playwright test --browser=all tests/browser.spec.ts",
     "format": "oxfmt",
-    "lint": "oxfmt --check && oxlint"
+    "lint": "oxfmt --check && oxlint",
+    "demo": "rm -rf _site && bun build demo/index.ts demo/shop.ts --outdir _site --target browser --minify && cp demo/index.html demo/shop.html _site/"
   },
   "exports": {
     ".": {

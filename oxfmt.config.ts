@@ -6,6 +6,7 @@ export default defineConfig({
 	ignorePatterns: [
 		"**/*.{md,yaml,yml}",
 		"dist",
+		"_site",
 		"format/vectors.json",
 		"tests/rrweb.json",
 	],
