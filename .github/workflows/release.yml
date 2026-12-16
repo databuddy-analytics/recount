@@ -40,6 +40,7 @@ jobs:
       - name: Install Playwright browsers
         run: bunx playwright install --with-deps chromium firefox webkit
       - run: bun run test:browser
+      - run: bun run check:package
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dist
@@ -87,9 +88,13 @@ jobs:
     name: Install from npm
     needs: publish
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24"
@@ -98,27 +103,17 @@ jobs:
         env:
           EXPECTED_VERSION: ${{ inputs.version }}
         run: |
-          smoke_dir="$RUNNER_TEMP/smoke"
-          mkdir -p "$smoke_dir"
           for attempt in {1..30}; do
-            if npm install --prefer-online --ignore-scripts --prefix "$smoke_dir" "@databuddy/replay@$EXPECTED_VERSION" --no-audit --no-fund; then
-              break
-            fi
-            if [ "$attempt" -eq 30 ]; then
-              exit 1
+            if node tests/package.mjs "@databuddy/replay@$EXPECTED_VERSION" "$EXPECTED_VERSION"; then
+              exit 0
             fi
             sleep 30
           done
-          cd "$smoke_dir"
+          exit 1
+      - name: Check the npm signature and provenance
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          npm install --ignore-scripts --no-audit --no-fund "@databuddy/replay@$EXPECTED_VERSION"
           npm audit signatures
-          node --input-type=module <<'JS'
-          import assert from "node:assert/strict";
-          import { readFile } from "node:fs/promises";
-          const pkg = JSON.parse(await readFile("node_modules/@databuddy/replay/package.json", "utf8"));
-          assert.equal(pkg.version, process.env.EXPECTED_VERSION);
-          for (const entry of Object.keys(pkg.exports)) {
-            const specifier = entry === "." ? pkg.name : `${pkg.name}/${entry.slice(2)}`;
-            const exported = await import(specifier);
-            assert.ok(Object.keys(exported).length > 0, `${specifier} exports nothing`);
-          }
-          JS

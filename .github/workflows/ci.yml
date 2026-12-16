@@ -32,3 +32,5 @@ jobs:
         run: bunx playwright install --with-deps chromium firefox webkit
       # Builds dist first, then tests the built package in Chromium, Firefox and WebKit.
       - run: bun run test:browser
+      # Lints the published files, checks type resolution and imports every entry from the packed tarball in Node.
+      - run: bun run check:package

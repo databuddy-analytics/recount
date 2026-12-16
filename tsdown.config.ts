@@ -64,6 +64,7 @@ export default defineConfig([
 		],
 		dts: true,
 		minify: true,
+		sourcemap: true,
 		plugins: [
 			{
 				name: "standalone-package",
