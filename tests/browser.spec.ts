@@ -1854,6 +1854,11 @@ test("cursor and scroll follow playback time across edits, seeks, and idle gaps"
 				},
 			},
 			move(65, 110, -15),
+			{
+				type: 3,
+				timestamp: 75,
+				data: { source: 2, type: 2, id, x: 110, y: 20 },
+			},
 			{ type: 3, timestamp: 100, data: { source: 3, id, x: 0, y: 200 } },
 			move(2000, 510),
 			{

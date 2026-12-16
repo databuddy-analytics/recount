@@ -45,7 +45,7 @@ export function createPlaybackEngine(
 	};
 	let viewport = initialViewport;
 	const snapshots: { at: number; index: number; viewport: Viewport }[] = [];
-	const interactions: number[] = [];
+	const interactions: ReplayEvent[] = [];
 	let skipInactive = options.skipInactive;
 	let duration = 0;
 	let snapshotTime = 0;
@@ -54,37 +54,49 @@ export function createPlaybackEngine(
 	let lastTick = 0;
 	let skipSpeed = 0;
 	let nextInteraction = 0;
-	type Sample = Extract<
-		ReplayEvent,
-		{ type: typeof EVENT_INCREMENTAL_SNAPSHOT }
-	>;
-	const motion = new Map<number | "pointer", Sample>();
+	type Movement = Extract<IncrementalData, { positions: unknown }>;
+	let pointer: { data: Movement; at: number } | undefined;
 	const scrollGlide = 300;
 	const gliding = new Set<number>();
 	const settledScrolls = new Map<
 		number,
-		{ x: number; y: number; at: number }
+		{ x: number; y: number; at: number; sampled: boolean }
 	>();
 	let pageStart = 0;
 
+	function time(event: ReplayEvent) {
+		return event.timestamp - start;
+	}
+
+	function isMovement(data: IncrementalData): data is Movement {
+		return (
+			(data.source === SOURCE_MOUSE_MOVE ||
+				data.source === SOURCE_TOUCH_MOVE ||
+				data.source === SOURCE_DRAG) &&
+			Array.isArray(data.positions)
+		);
+	}
+
 	let earliestDelayed = Infinity;
 	function indexEvent(event: ReplayEvent, earliestTime = duration) {
-		const at = Math.max(earliestTime, event.timestamp - start);
+		const at = Math.max(earliestTime, time(event));
 		if (at < duration) {
 			earliestDelayed = Math.min(earliestDelayed, at);
 		}
 		duration = Math.max(duration, at);
 		const index = events.length;
-		events.push(
-			event.timestamp < start + at ? { ...event, timestamp: start + at } : event
-		);
+		const timed =
+			at > time(event) ? { ...event, timestamp: start + at } : event;
+		events.push(timed);
 		if (!event.data) {
 			return;
 		}
 		if (event.type === EVENT_FULL_SNAPSHOT) {
+			interactions.push(timed);
 			snapshotTime = duration;
 			snapshots.push({ at: duration, index, viewport });
 		} else if (event.type === EVENT_META) {
+			interactions.push(timed);
 			viewport = event.data;
 		} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 			const { source } = event.data;
@@ -95,7 +107,7 @@ export function createPlaybackEngine(
 				(source > SOURCE_MUTATION && source <= SOURCE_TOUCH_MOVE) ||
 				source === SOURCE_DRAG
 			) {
-				interactions.push(at);
+				interactions.push(timed);
 			}
 		}
 	}
@@ -107,10 +119,7 @@ export function createPlaybackEngine(
 		if (event.type === EVENT_INCREMENTAL_SNAPSHOT && event.data) {
 			const data = event.data;
 			if (
-				(data.source === SOURCE_MOUSE_MOVE ||
-					data.source === SOURCE_TOUCH_MOVE ||
-					data.source === SOURCE_DRAG) &&
-				Array.isArray(data.positions) &&
+				isMovement(data) &&
 				(data.positions.length > 1 || data.positions[0]?.timeOffset)
 			) {
 				for (const point of data.positions) {
@@ -123,7 +132,7 @@ export function createPlaybackEngine(
 						snapshotTime
 					);
 				}
-				duration = Math.max(duration, event.timestamp - start);
+				duration = Math.max(duration, time(event));
 				return;
 			}
 		}
@@ -159,25 +168,24 @@ export function createPlaybackEngine(
 			return position;
 		}
 		const last = events[cursor - 1];
-		const rebuild = last && last.timestamp - start > earliestDelayed;
+		const rebuild = last && time(last) > earliestDelayed;
 		if (earliestDelayed !== Infinity) {
-			sortDelayedEvents(events, (event) => event.timestamp - start);
-			sortDelayedEvents(interactions, (time) => time);
+			sortDelayedEvents(events);
+			sortDelayedEvents(interactions);
 			earliestDelayed = Infinity;
 		}
 		if (redraw || rebuild) {
 			cursor = 0;
 			seek(displayedAt - start);
 		} else {
-			const sample = motion.get("pointer");
-			const previous = sample && motionPoint(sample.data);
+			const previous = pointer?.data.positions[0];
 			if (previous) {
 				screen.move(false, previous);
 			}
 		}
 		return position;
 	}
-	function sortDelayedEvents<T>(values: T[], time: (value: T) => number) {
+	function sortDelayedEvents(values: ReplayEvent[]) {
 		let first = values.length;
 		while (first) {
 			const previous = values[first - 1];
@@ -209,51 +217,29 @@ export function createPlaybackEngine(
 		return low;
 	}
 
-	function interruptsMotion(event: ReplayEvent) {
+	function pageBoundary(event: ReplayEvent) {
 		return (
 			event.type === EVENT_FULL_SNAPSHOT ||
 			event.type === EVENT_META ||
 			(event.type === EVENT_INCREMENTAL_SNAPSHOT &&
-				(event.data?.source === SOURCE_MOUSE_INTERACTION ||
-					event.data?.source === SOURCE_VIEWPORT_RESIZE))
+				event.data?.source === SOURCE_VIEWPORT_RESIZE)
 		);
 	}
 
-	function motionKey(data: IncrementalData) {
-		if (data?.source === SOURCE_SCROLL) {
-			return data.id;
-		}
-		return data && typeof data === "object" && "positions" in data
-			? "pointer"
-			: undefined;
-	}
-	function maxSampleGap(key: number | "pointer") {
-		return 2 * (key === "pointer" ? pointerInterval : scrollInterval);
-	}
-
-	function motionPoint(data: IncrementalData) {
-		return data.source === SOURCE_SCROLL
-			? data
-			: "positions" in data
-				? data.positions?.[0]
-				: undefined;
-	}
-
 	function apply(event: ReplayEvent) {
-		if (event.type === EVENT_FULL_SNAPSHOT) {
+		if (pageBoundary(event)) {
 			settledScrolls.clear();
-			pageStart = event.timestamp - start;
-		}
-		if (interruptsMotion(event)) {
-			motion.clear();
+			pageStart = time(event);
+			pointer = undefined;
 		} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
-			const key = motionKey(event.data);
-			if (key !== undefined) {
-				motion.set(key, event);
-			}
-			if (event.data.source === SOURCE_SCROLL) {
-				const { id, x, y } = event.data;
-				settledScrolls.set(id, { x, y, at: event.timestamp - start });
+			const { data } = event;
+			if (data.source === SOURCE_MOUSE_INTERACTION) {
+				pointer = undefined;
+			} else if (isMovement(data)) {
+				pointer = { data, at: time(event) };
+			} else if (data.source === SOURCE_SCROLL) {
+				const { id, x, y } = data;
+				settledScrolls.set(id, { x, y, at: time(event), sampled: true });
 			}
 		}
 		screen.apply(event);
@@ -269,61 +255,41 @@ export function createPlaybackEngine(
 		);
 	}
 
-	function interpolateMotion() {
-		for (const [key, sample] of motion) {
-			if (position - (sample.timestamp - start) >= maxSampleGap(key)) {
-				motion.delete(key);
-			}
-		}
-		if (!motion.size) {
+	function interpolatePointer() {
+		if (!pointer || position - pointer.at >= 2 * pointerInterval) {
+			pointer = undefined;
 			return;
 		}
-		const pending = new Map(motion);
-		for (let i = cursor; pending.size && i < events.length; i++) {
-			const next = events[i];
+		for (let i = nextInteraction; i < interactions.length; i++) {
+			const next = interactions[i];
 			if (
 				!next ||
-				next.timestamp - start - position >
-					2 * Math.max(pointerInterval, scrollInterval) ||
-				interruptsMotion(next)
+				time(next) - pointer.at > 2 * pointerInterval ||
+				next.type !== EVENT_INCREMENTAL_SNAPSHOT ||
+				next.data.source === SOURCE_MOUSE_INTERACTION ||
+				next.data.source === SOURCE_VIEWPORT_RESIZE
 			) {
 				return;
 			}
-			if (next.type !== EVENT_INCREMENTAL_SNAPSHOT) {
+			if (!isMovement(next.data)) {
 				continue;
 			}
-			const key = motionKey(next.data);
-			if (key === undefined) {
-				continue;
-			}
-			const previous = pending.get(key);
-			if (!previous) {
-				continue;
-			}
-			pending.delete(key);
-			const span = next.timestamp - previous.timestamp;
-			if (
-				span <= 0 ||
-				span > maxSampleGap(key) ||
-				previous.data.source !== next.data.source
-			) {
-				continue;
-			}
-			const from = motionPoint(previous.data);
-			const to = motionPoint(next.data);
+			const from = pointer.data.positions[0];
+			const to = next.data.positions[0];
 			if (
 				from &&
 				to &&
-				(from.id === to.id ||
-					(key === "pointer" && sameDocument(from.id, to.id)))
+				pointer.data.source === next.data.source &&
+				(from.id === to.id || sameDocument(from.id, to.id))
 			) {
-				const fraction = (position - (previous.timestamp - start)) / span;
-				screen.move(key !== "pointer", {
+				const fraction = (position - pointer.at) / (time(next) - pointer.at);
+				screen.move(false, {
 					id: from.id,
 					x: from.x + (to.x - from.x) * fraction,
 					y: from.y + (to.y - from.y) * fraction,
 				});
 			}
+			return;
 		}
 	}
 
@@ -332,46 +298,39 @@ export function createPlaybackEngine(
 		if (!offset) {
 			return;
 		}
-		const resting = { ...offset, at: pageStart };
+		const resting = { ...offset, at: pageStart, sampled: false };
 		settledScrolls.set(id, resting);
 		return resting;
 	}
 
 	function glideIntoScrolls() {
-		gliding.clear();
-		const seen = new Set<number>();
-		for (let i = cursor; i < events.length; i++) {
-			const next = events[i];
-			if (!next || next.timestamp - start - position > scrollGlide) {
-				return;
-			}
-			if (next.type === EVENT_FULL_SNAPSHOT || next.type === EVENT_META) {
+		for (let i = nextInteraction; i < interactions.length; i++) {
+			const next = interactions[i];
+			if (!next || time(next) - position > scrollGlide || pageBoundary(next)) {
 				return;
 			}
 			if (
 				next.type !== EVENT_INCREMENTAL_SNAPSHOT ||
 				next.data.source !== SOURCE_SCROLL ||
-				seen.has(next.data.id)
+				gliding.has(next.data.id)
 			) {
 				continue;
 			}
 			const { id, x, y } = next.data;
-			seen.add(id);
-			const at = next.timestamp - start;
-			const sample = motion.get(id);
-			if (sample && at - (sample.timestamp - start) <= maxSampleGap(id)) {
-				continue;
-			}
+			const at = time(next);
 			const from = settledScrolls.get(id) ?? restingScroll(id);
 			if (!from) {
 				continue;
 			}
-			const begin = Math.max(at - scrollGlide, from.at, pageStart);
+			const begin = Math.max(at - scrollGlide, from.at);
 			if (position <= begin || at <= begin) {
 				continue;
 			}
 			const t = (position - begin) / (at - begin);
-			const eased = t * t * (3 - 2 * t);
+			const eased =
+				from.sampled && at - from.at <= 2 * scrollInterval
+					? t
+					: t * t * (3 - 2 * t);
 			gliding.add(id);
 			screen.move(true, {
 				id,
@@ -384,15 +343,20 @@ export function createPlaybackEngine(
 	function draw(at: number) {
 		position = Math.min(at, duration);
 		let event = events[cursor];
-		while (event && event.timestamp - start <= position) {
+		while (event && time(event) <= position) {
 			cursor++;
 			apply(event);
 			event = events[cursor];
 		}
-		if (motion.size) {
-			interpolateMotion();
+		let next = interactions[nextInteraction];
+		while (next && time(next) <= position) {
+			next = interactions[++nextInteraction];
 		}
-		glideIntoScrolls();
+		gliding.clear();
+		if (next && time(next) - position <= scrollGlide) {
+			interpolatePointer();
+			glideIntoScrolls();
+		}
 		screen.paint(start + position);
 	}
 
@@ -413,7 +377,7 @@ export function createPlaybackEngine(
 		const last = events[cursor - 1];
 		if (
 			cursor <= snapshot.index ||
-			(last && cursor > snapshot.index + 1 && last.timestamp - start > at)
+			(last && cursor > snapshot.index + 1 && time(last) > at)
 		) {
 			screen.resize(snapshot.viewport);
 			cursor = snapshot.index;
@@ -430,7 +394,7 @@ export function createPlaybackEngine(
 				}
 			}
 		}
-		nextInteraction = upperBound(interactions, at, (ms) => ms);
+		nextInteraction = upperBound(interactions, at, time);
 		draw(at);
 	}
 
@@ -438,7 +402,9 @@ export function createPlaybackEngine(
 		addEvents,
 		getNode: screen.getNode,
 		destroy() {
-			motion.clear();
+			pointer = undefined;
+			settledScrolls.clear();
+			gliding.clear();
 			packets.length = 0;
 			clearIndex();
 			screen.destroy();
@@ -468,10 +434,12 @@ export function createPlaybackEngine(
 		tick(now: number) {
 			const elapsed = Math.max(0, now - lastTick);
 			lastTick = now;
-			while ((interactions[nextInteraction] ?? Infinity) <= position) {
-				nextInteraction++;
+			let index = nextInteraction;
+			let action = skipInactive ? interactions[index] : undefined;
+			while (action && action.type !== EVENT_INCREMENTAL_SNAPSHOT) {
+				action = interactions[++index];
 			}
-			const next = interactions[nextInteraction];
+			const next = action && time(action);
 			if (
 				skipInactive &&
 				!skipSpeed &&
