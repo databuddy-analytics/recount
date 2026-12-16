@@ -1288,6 +1288,7 @@ test("identical attributes cost no events and removing an inline style removes i
 		}
 		field.style.color = "red";
 		field.className = "loading";
+		field.setAttribute("data-request", "id-123");
 		const events: ReplayEvent[] = [];
 		const recorder = window.replayApp.recordDOM({
 			emit: (e) => events.push(e),
@@ -1297,7 +1298,12 @@ test("identical attributes cost no events and removing an inline style removes i
 		field.className = "loading";
 		field.setAttribute("style", field.style.cssText);
 		await Promise.resolve();
+		field.setAttribute("onclick", "secret()");
+		await Promise.resolve();
+		field.setAttribute("data-request", "id-456");
+		await Promise.resolve();
 		const unchanged = events.length - before;
+		field.setAttribute("data-request", "id 789");
 		field.removeAttribute("style");
 		field.title = "Sent";
 		field.setAttribute("__proto__", "present");
@@ -1318,6 +1324,7 @@ test("identical attributes cost no events and removing an inline style removes i
 			state?.className,
 			state?.title,
 			state?.getAttribute("__proto__"),
+			state?.getAttribute("data-request"),
 			state?.ownerDocument.querySelector("button")?.className,
 		];
 		player.destroy();
@@ -1329,7 +1336,7 @@ test("identical attributes cost no events and removing an inline style removes i
 	});
 	expect(result).toEqual({
 		unchanged: 0,
-		attrs: [false, "loading", "****", "present", "ready"],
+		attrs: [false, "loading", "****", "present", "** ***", "ready"],
 		leaked: false,
 	});
 });

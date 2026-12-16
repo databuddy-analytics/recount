@@ -34,8 +34,10 @@ import type { observeInteractions } from "./interactions";
 import {
 	cleanRecorderEvent,
 	cleanStyleUrls,
+	ignoredAttribute,
 	isNumericDisplay,
 	maskText,
+	unchangedAttribute,
 	type MaskPath,
 } from "./privacy";
 import type { DocumentStyles, styleObserver } from "./styles";
@@ -690,6 +692,7 @@ function observeDocument(
 			const { target, attributeName: name } = record;
 			if (name && isElement(target)) {
 				if (
+					ignoredAttribute(name) ||
 					!ids.has(target) ||
 					(name === "value" && privateDisplay(target)) ||
 					(config.recordInputs === false &&
@@ -704,7 +707,7 @@ function observeDocument(
 						? "xlink:href"
 						: name;
 				const attrs = changed.get(target);
-				if (attrs && Object.getOwnPropertyDescriptor(attrs, key)) {
+				if (attrs && Object.prototype.hasOwnProperty.call(attrs, key)) {
 					continue;
 				}
 				if (
@@ -824,7 +827,7 @@ function observeDocument(
 			let change: AttributeMutation | undefined;
 			for (const key of Object.keys(attributes)) {
 				const value = elementMethods.getAttribute.call(target, key);
-				if (attributes[key] === value && key !== "open") {
+				if (unchangedAttribute(key, attributes[key], value)) {
 					Reflect.deleteProperty(attributes, key);
 					continue;
 				}

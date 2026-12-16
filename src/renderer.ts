@@ -212,7 +212,7 @@ export function createReplayRenderer(
 			typeof rule.selectorText === "string" &&
 			rule.selectorText.includes(":hover")
 		) {
-			rule.selectorText = rule.selectorText.replaceAll(
+			rule.selectorText = rule.selectorText.replace(
 				/\\.|"(?:\\.|[^"\\])*"|:hover\b/g,
 				(part) => (part === ":hover" ? "[data-rr-hover]" : part)
 			);

@@ -23,21 +23,56 @@ interface ReplayPrivacyOptions {
 	attributeTargets?: ReadonlyMap<number, Element>;
 }
 
-const TEXT_ATTRIBUTES = new Set(
-	"alt aria-description aria-label aria-placeholder aria-roledescription aria-valuetext content label placeholder summary title".split(
-		" "
-	)
-);
-const STYLING_DATA_ATTRIBUTES = new Set(
-	"data-active data-align data-checked data-closed data-disabled data-expanded data-focus data-headlessui-state data-highlighted data-hover data-motion data-open data-orientation data-placeholder data-pressed data-selected data-side data-size data-slot data-state data-swipe data-theme data-variant".split(
-		" "
-	)
-);
-const URL_ATTRIBUTES = new Set(
-	"action background cite data formaction href poster rr_src src xlink:href".split(
-		" "
-	)
-);
+const TEXT_ATTRIBUTES = new Set([
+	"alt",
+	"aria-description",
+	"aria-label",
+	"aria-placeholder",
+	"aria-roledescription",
+	"aria-valuetext",
+	"content",
+	"label",
+	"placeholder",
+	"summary",
+	"title",
+]);
+const STYLING_DATA_ATTRIBUTES = new Set([
+	"active",
+	"align",
+	"checked",
+	"closed",
+	"disabled",
+	"expanded",
+	"focus",
+	"headlessui-state",
+	"highlighted",
+	"hover",
+	"motion",
+	"open",
+	"orientation",
+	"placeholder",
+	"pressed",
+	"selected",
+	"side",
+	"size",
+	"slot",
+	"state",
+	"swipe",
+	"theme",
+	"variant",
+]);
+const URL_ATTRIBUTES = new Set([
+	"action",
+	"background",
+	"cite",
+	"data",
+	"formaction",
+	"href",
+	"poster",
+	"rr_src",
+	"src",
+	"xlink:href",
+]);
 const LOCAL_RESOURCE = /^#[a-zA-Z_][\w.:-]*$/;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
@@ -49,15 +84,32 @@ export function maskInput(value: string): string {
 
 export function maskText(text: string): string {
 	return WHITESPACE.test(text)
-		? text.replaceAll(NON_WHITESPACE, "*")
+		? text.replace(NON_WHITESPACE, "*")
 		: maskInput(text);
 }
 
-function isMaskedDataAttribute(key: string): boolean {
+function masksText(key: string): boolean {
 	return (
-		key.startsWith("data-") &&
-		!key.startsWith("data-replay-") &&
-		!STYLING_DATA_ATTRIBUTES.has(key)
+		TEXT_ATTRIBUTES.has(key) ||
+		(key.startsWith("data-") &&
+			!key.startsWith("data-replay-") &&
+			!STYLING_DATA_ATTRIBUTES.has(key.slice(5)))
+	);
+}
+
+export function unchangedAttribute(
+	key: string,
+	old: string | null | undefined,
+	value: string | null
+) {
+	if (old === value) {
+		return key !== "open";
+	}
+	return (
+		value !== null &&
+		old?.length === value.length &&
+		masksText(key) &&
+		maskText(old) === maskText(value)
 	);
 }
 
@@ -90,7 +142,7 @@ export function cleanStyleUrls(
 	maskPath?: MaskPath,
 	base?: string
 ): string {
-	return style.replaceAll(CSS_URL, (match, quote: string, url: string) =>
+	return style.replace(CSS_URL, (match, quote: string, url: string) =>
 		url.startsWith("data:image/") || LOCAL_RESOURCE.test(url)
 			? match
 			: `url(${quote}${cleanReplayUrl(url, maskPath, base)}${quote})`
@@ -115,6 +167,16 @@ export function isNumericDisplay(tag: string | undefined) {
 	return tag === "progress" || tag === "meter" || tag === "li";
 }
 
+export function ignoredAttribute(key: string) {
+	return (
+		key === "srcdoc" ||
+		key === "selected" ||
+		key === "srcset" ||
+		key === "ping" ||
+		key.startsWith("on")
+	);
+}
+
 function cleanAttributes(
 	input: Attributes | AttributeMutation["attributes"],
 	{ maskPath, base, maskDisplayValues }: ReplayPrivacyOptions,
@@ -129,13 +191,7 @@ function cleanAttributes(
 		}
 		const value = input[name];
 		const key = name.toLowerCase();
-		if (
-			key === "srcdoc" ||
-			key === "selected" ||
-			key === "srcset" ||
-			key === "ping" ||
-			key.startsWith("on")
-		) {
+		if (ignoredAttribute(key)) {
 			Reflect.deleteProperty(input, name);
 			continue;
 		}
@@ -149,7 +205,7 @@ function cleanAttributes(
 				) {
 					input[name] = maskInput(value);
 				}
-			} else if (TEXT_ATTRIBUTES.has(key) || isMaskedDataAttribute(key)) {
+			} else if (masksText(key)) {
 				input[name] = maskText(value);
 			} else if (URL_ATTRIBUTES.has(key)) {
 				if (

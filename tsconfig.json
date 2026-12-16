@@ -4,7 +4,7 @@
     "target": "ES2025",
     "module": "preserve",
     "moduleDetection": "force",
-    "lib": ["DOM", "DOM.Iterable", "ES2021"],
+    "lib": ["DOM", "DOM.Iterable", "ES2020"],
     "types": [],
     "strict": true,
     "skipLibCheck": true,
