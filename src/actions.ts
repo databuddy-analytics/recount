@@ -1,29 +1,47 @@
 import {
-	EventType,
-	IncrementalSource,
-	MediaInteractions,
-	MouseInteractions,
+	type MediaInteractions,
+	type MouseInteractions,
+	EVENT_FULL_SNAPSHOT,
+	EVENT_INCREMENTAL_SNAPSHOT,
+	MEDIA_PAUSE,
+	MEDIA_PLAY,
+	MEDIA_RATE_CHANGE,
+	MEDIA_SEEKED,
+	MEDIA_VOLUME_CHANGE,
+	MOUSE_BLUR,
+	MOUSE_CLICK,
+	MOUSE_CONTEXT_MENU,
+	MOUSE_DBL_CLICK,
+	MOUSE_DOWN,
+	MOUSE_FOCUS,
+	MOUSE_TOUCH_CANCEL,
+	MOUSE_TOUCH_END,
+	MOUSE_TOUCH_START,
+	MOUSE_UP,
+	SOURCE_INPUT,
+	SOURCE_MEDIA_INTERACTION,
+	SOURCE_MOUSE_INTERACTION,
 } from "./codes";
 import type { IncrementalData, ReplayEvent } from "./events";
 
 export const pointerActions = {
-	[MouseInteractions.MouseDown]: "pointerDown",
-	[MouseInteractions.MouseUp]: "pointerUp",
-	[MouseInteractions.Click]: "click",
-	[MouseInteractions.DblClick]: "doubleClick",
-	[MouseInteractions.ContextMenu]: "contextMenu",
-	[MouseInteractions.TouchStart]: "touchStart",
-	[MouseInteractions.TouchEnd]: "touchEnd",
-	[MouseInteractions.TouchCancel]: "touchCancel",
-	[MouseInteractions.Focus]: "focus",
-	[MouseInteractions.Blur]: "blur",
+	[MOUSE_DOWN]: "pointerDown",
+	[MOUSE_UP]: "pointerUp",
+	[MOUSE_CLICK]: "click",
+	[MOUSE_DBL_CLICK]: "doubleClick",
+	[MOUSE_CONTEXT_MENU]: "contextMenu",
+	[MOUSE_TOUCH_START]: "touchStart",
+	[MOUSE_TOUCH_END]: "touchEnd",
+	[MOUSE_TOUCH_CANCEL]: "touchCancel",
+	[MOUSE_FOCUS]: "focus",
+	[MOUSE_BLUR]: "blur",
 } as const;
 export const mediaActions = {
-	[MediaInteractions.Play]: "play",
-	[MediaInteractions.Pause]: "pause",
-	[MediaInteractions.Seeked]: "seek",
-	[MediaInteractions.VolumeChange]: "volumeChange",
-	[MediaInteractions.RateChange]: "rateChange",
+	[MEDIA_PLAY]: "play",
+	[MEDIA_PAUSE]: "pause",
+	[MEDIA_SEEKED]: "seek",
+	[MEDIA_VOLUME_CHANGE]: "volumeChange",
+	[MEDIA_RATE_CHANGE]: "rateChange",
 } as const;
 
 export type PointerKind = (typeof pointerActions)[MouseInteractions];
@@ -37,9 +55,9 @@ export type ReplayAction = Action & { index: number; offsetMs: number };
 
 export function discreteAction(data: IncrementalData): Action | undefined {
 	if (
-		data.source !== IncrementalSource.Input &&
-		data.source !== IncrementalSource.MouseInteraction &&
-		data.source !== IncrementalSource.MediaInteraction
+		data.source !== SOURCE_INPUT &&
+		data.source !== SOURCE_MOUSE_INTERACTION &&
+		data.source !== SOURCE_MEDIA_INTERACTION
 	) {
 		return;
 	}
@@ -47,7 +65,7 @@ export function discreteAction(data: IncrementalData): Action | undefined {
 	if (!Number.isSafeInteger(nodeId)) {
 		return;
 	}
-	if (data.source === IncrementalSource.Input) {
+	if (data.source === SOURCE_INPUT) {
 		const { userTriggered } = data;
 		return {
 			kind: "input",
@@ -57,7 +75,7 @@ export function discreteAction(data: IncrementalData): Action | undefined {
 		};
 	}
 	const kind =
-		data.source === IncrementalSource.MouseInteraction
+		data.source === SOURCE_MOUSE_INTERACTION
 			? pointerActions[data.type]
 			: mediaActions[data.type];
 	return typeof kind === "string" ? { kind, nodeId } : undefined;
@@ -71,11 +89,11 @@ export function replayClock() {
 		start ??= event.timestamp;
 		const at = event.timestamp - start;
 		offsetMs = Math.max(offsetMs, at);
-		if (event.type === EventType.FullSnapshot) {
+		if (event.type === EVENT_FULL_SNAPSHOT) {
 			snapshot = offsetMs;
 		}
 		if (
-			event.type === EventType.IncrementalSnapshot &&
+			event.type === EVENT_INCREMENTAL_SNAPSHOT &&
 			"positions" in event.data &&
 			Array.isArray(event.data.positions)
 		) {
@@ -100,7 +118,7 @@ export function* replayActions(
 	const clock = replayClock();
 	for (const [index, event] of events.entries()) {
 		const offsetMs = clock.advance(event);
-		if (event.type !== EventType.IncrementalSnapshot) {
+		if (event.type !== EVENT_INCREMENTAL_SNAPSHOT) {
 			continue;
 		}
 		const action = discreteAction(event.data);

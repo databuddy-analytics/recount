@@ -5,7 +5,23 @@ import {
 	type PointerKind,
 	replayClock,
 } from "./actions";
-import { EventType, IncrementalSource, NodeType, type reasons } from "./codes";
+import {
+	type reasons,
+	EVENT_FULL_SNAPSHOT,
+	EVENT_INCREMENTAL_SNAPSHOT,
+	EVENT_META,
+	NODE_DOCUMENT,
+	NODE_ELEMENT,
+	SOURCE_DRAG,
+	SOURCE_INPUT,
+	SOURCE_MEDIA_INTERACTION,
+	SOURCE_MOUSE_INTERACTION,
+	SOURCE_MUTATION,
+	SOURCE_SCROLL,
+	SOURCE_SELECTION,
+	SOURCE_TOUCH_MOVE,
+	SOURCE_VIEWPORT_RESIZE,
+} from "./codes";
 import type {
 	IncrementalData,
 	ReplayEvent,
@@ -174,13 +190,13 @@ export function activity(
 	target?: ActionTarget,
 	trusted?: boolean
 ): Activity | undefined {
-	if (data.source === IncrementalSource.ViewportResize) {
+	if (data.source === SOURCE_VIEWPORT_RESIZE) {
 		return { kind: "resize", width: data.width, height: data.height };
 	}
-	if (data.source === IncrementalSource.Scroll) {
+	if (data.source === SOURCE_SCROLL) {
 		return { kind: "scroll", nodeId: data.id, target, x: data.x, y: data.y };
 	}
-	if (data.source === IncrementalSource.Selection) {
+	if (data.source === SOURCE_SELECTION) {
 		return { kind: "selection", ranges: data.ranges.length };
 	}
 
@@ -190,7 +206,7 @@ export function activity(
 	}
 	if (action.kind === "input") {
 		if (
-			data.source === IncrementalSource.Input &&
+			data.source === SOURCE_INPUT &&
 			(target?.type === "checkbox" || target?.type === "radio") &&
 			typeof data.isChecked === "boolean"
 		) {
@@ -198,7 +214,7 @@ export function activity(
 		}
 		return { ...action, target };
 	}
-	if (data.source === IncrementalSource.MouseInteraction) {
+	if (data.source === SOURCE_MOUSE_INTERACTION) {
 		return {
 			...action,
 			target,
@@ -207,7 +223,7 @@ export function activity(
 			y: finite(data.y),
 		};
 	}
-	if (data.source === IncrementalSource.MediaInteraction) {
+	if (data.source === SOURCE_MEDIA_INTERACTION) {
 		return {
 			...action,
 			target,
@@ -226,9 +242,9 @@ export function movement(
 	target?: ActionTarget
 ): Activity {
 	const kind =
-		data.source === IncrementalSource.Drag
+		data.source === SOURCE_DRAG
 			? "drag"
-			: data.source === IncrementalSource.TouchMove
+			: data.source === SOURCE_TOUCH_MOVE
 				? "touchMove"
 				: "move";
 	return { kind, nodeId: point.id, x: point.x, y: point.y, target };
@@ -292,7 +308,7 @@ function targetIndex() {
 			return;
 		}
 		const parent = parentId === undefined ? undefined : entryFor(parentId);
-		if (node.type === NodeType.Document && parent?.children) {
+		if (node.type === NODE_DOCUMENT && parent?.children) {
 			for (const id of parent.children) {
 				if (nodes.get(id)?.name === null) {
 					remove(id);
@@ -308,11 +324,11 @@ function targetIndex() {
 				entry = entryFor(child.id);
 			}
 			entry.parent = owner;
-			entry.name = child.type === NodeType.Element ? child.tagName : null;
+			entry.name = child.type === NODE_ELEMENT ? child.tagName : null;
 			if (owner) {
 				(owner.children ??= new Set()).add(child.id);
 			}
-			if (child.type === NodeType.Element && child.attributes) {
+			if (child.type === NODE_ELEMENT && child.attributes) {
 				update(child.id, child.attributes);
 			}
 			for (const item of child.childNodes) {
@@ -354,7 +370,7 @@ export function* extractTimeline(
 	for (const event of events) {
 		index++;
 		const offsetMs = clock.advance(event);
-		if (event.type === EventType.Meta) {
+		if (event.type === EVENT_META) {
 			const { href, width, height } = event.data;
 			yield {
 				index,
@@ -366,18 +382,18 @@ export function* extractTimeline(
 			};
 			continue;
 		}
-		if (event.type === EventType.FullSnapshot) {
+		if (event.type === EVENT_FULL_SNAPSHOT) {
 			targets = targetIndex();
 			targets.add(event.data.node);
 			yield { index, offsetMs, kind: "snapshot" };
 			continue;
 		}
-		if (event.type !== EventType.IncrementalSnapshot) {
+		if (event.type !== EVENT_INCREMENTAL_SNAPSHOT) {
 			continue;
 		}
 
 		const { data } = event;
-		if (data.source === IncrementalSource.Mutation) {
+		if (data.source === SOURCE_MUTATION) {
 			for (const { id } of data.removes) {
 				targets.remove(id);
 			}
