@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.1
+
+- Extend URL redaction to SVG paint references and stylesheets assembled across text nodes. Local SVG references still work.
+- Capture page changes made by the opening callback. Keep pending changes when an application takes a manual snapshot.
+- Keep masked fields in sync when an application edits a range, steps a number or assigns a numeric or date value.
+- Distinguish edits when a focused field moves between labeled contexts. Recognize alert and status roles with surrounding whitespace.
+- Existing recordings and the file format are unchanged.
+
 ## 1.1.0
 
 - Use `includeContext` to identify which panel a visitor interacted with. When reading a visual recording, `includeNotices` adds labeled status and alert changes to the timeline. Both options are off by default. Leave them off when exporting timelines for the strict 1.0.0 reader.

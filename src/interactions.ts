@@ -6,6 +6,7 @@ import {
 	isField,
 	isNode,
 	isTag,
+	observeMethod,
 	observeSetter,
 	onAbort,
 	scrollPosition,
@@ -320,9 +321,17 @@ function observeInputs(
 			commit();
 		}
 	}
-	observeSetter(view.HTMLInputElement.prototype, "value", input, signal);
-	observeSetter(view.HTMLInputElement.prototype, "checked", input, signal);
-	observeSetter(view.HTMLTextAreaElement.prototype, "value", input, signal);
+	const field = view.HTMLInputElement.prototype;
+	for (const name of ["checked", "valueAsDate", "valueAsNumber"]) {
+		observeSetter(field, name, input, signal);
+	}
+	for (const proto of [field, view.HTMLTextAreaElement.prototype]) {
+		observeSetter(proto, "value", input, signal);
+		observeMethod(proto, "setRangeText", (target) => input(target), signal);
+	}
+	for (const name of ["stepUp", "stepDown"]) {
+		observeMethod(field, name, (target) => input(target), signal);
+	}
 	observeSetter(view.HTMLSelectElement.prototype, "value", input, signal);
 	observeSetter(
 		view.HTMLSelectElement.prototype,

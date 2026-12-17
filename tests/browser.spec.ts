@@ -6799,3 +6799,209 @@ test("headless recording restores route context when consent resumes and stops i
 		{ kind: "page", url: "https://shop.example.test/complete" },
 	]);
 });
+
+test("SVG paint and split styles keep local references and drop URL credentials", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const results = await page.evaluate(async () => {
+		const { record, recordDOM, createPlayer, encodeReplay, decodeReplay } =
+			window.replayApp;
+		const states = [];
+		for (const mode of ["full", "dom", "off"]) {
+			document.body.innerHTML =
+				'<svg><rect fill="url(/users/42/paint.svg?private-fill#t)" filter="url(#local)"/></svg><p>Text</p>';
+			const rect = document.querySelector("rect");
+			if (!rect) throw Error("Missing paint");
+			const style = document.body.appendChild(document.createElement("style"));
+			const tail = document.createTextNode(
+				"l(/users/42/a?private-photo);color:red}"
+			);
+			style.append("p{background-image:ur", tail);
+			const events: ReplayEvent[] = [];
+			const options = {
+				maskDisplayValues: true,
+				maskPath: (s: string) => s.replace("/42/", "/*/"),
+				emit: (e: ReplayEvent) => events.push(e),
+			};
+			const rec =
+				mode === "dom"
+					? recordDOM(options)
+					: record({ ...options, recordStyles: mode === "full" });
+			rect.setAttribute("stroke", "url('/users/42/stroke?private-stroke')");
+			tail.data = "l(/users/42/b?private-edit);color:blue}";
+			const late = document.body.appendChild(document.createElement("style"));
+			late.textContent = "p{padding:1px}";
+			await Promise.resolve();
+			late.append(
+				"p{background-image:url(/users/42/x",
+				"?private-late);padding:7px}"
+			);
+			await Promise.resolve();
+			style.textContent = "p{color:green}";
+			rec.stop();
+			const saved = encodeReplay(events);
+			const root = document.createElement("div");
+			document.body.appendChild(root);
+			const player = createPlayer({ root, events: decodeReplay(saved) });
+			player.seek(player.duration);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			const p = doc?.querySelector("p");
+			if (!p || !doc?.defaultView) throw Error("Missing paragraph");
+			const css = doc.defaultView.getComputedStyle(p);
+			states.push({
+				private: /private-|\/42\//.test(saved),
+				local: doc.querySelector("rect")?.getAttribute("filter"),
+				stroke: doc.querySelector("rect")?.getAttribute("stroke"),
+				color: css.color,
+				padding: css.paddingTop,
+				background: css.backgroundImage,
+			});
+			player.destroy();
+		}
+		return states;
+	});
+	for (const state of results)
+		expect(state).toEqual({
+			private: false,
+			local: "url(#local)",
+			stroke: "url('https://shop.example.test/users/*/stroke')",
+			color: "rgb(0, 128, 0)",
+			padding: "7px",
+			background: 'url("https://shop.example.test/users/*/x")',
+		});
+});
+
+test("initial snapshot callbacks can replace controls without losing subsequent clicks", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		const { record, createPlayer, extractTimeline } = window.replayApp;
+		const main = document.querySelector("main");
+		if (!main) throw Error("Missing checkout");
+		const recorder = record({
+			emit(e) {
+				events.push(e);
+				if (e.type === 2)
+					main.innerHTML = '<button data-replay-label="pay">Pay</button>';
+			},
+		});
+		main.querySelector("button")?.click();
+		recorder.stop();
+		const root = document.body.appendChild(document.createElement("aside"));
+		const player = createPlayer({ root, events });
+		player.seek(player.duration);
+		const button = root
+			.querySelector("iframe")
+			?.contentDocument?.querySelector("button")?.textContent;
+		player.destroy();
+		return {
+			button,
+			label: [...extractTimeline(events)].find((e) => e.kind === "click")
+				?.target?.label,
+		};
+	});
+	expect(result).toEqual({ button: "Pay", label: "pay" });
+});
+
+test("native form edits update masked playback and release the original methods", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const { record, createPlayer } = window.replayApp;
+		const area = document.body.appendChild(document.createElement("textarea"));
+		const coupon = document.querySelector("input");
+		if (!coupon) throw Error("Missing coupon");
+		coupon.value = "abc";
+		area.value = "hello";
+		const quantity = document.body.appendChild(document.createElement("input"));
+		quantity.type = "number";
+		quantity.value = "9";
+		const price = quantity.cloneNode();
+		if (!(price instanceof HTMLInputElement)) throw Error("Missing price");
+		document.body.appendChild(price);
+		const original = quantity.stepUp;
+		const evs: ReplayEvent[] = [];
+		const rec = record({ recordInputs: "change", emit: (e) => evs.push(e) });
+		coupon.setRangeText("secret", 0, 3);
+		area.setRangeText("xy", 0, 5);
+		quantity.stepUp();
+		price.valueAsNumber = 125;
+		rec.stop();
+		const root = document.body.appendChild(document.createElement("aside"));
+		const player = createPlayer({ root, events: evs });
+		player.seek(player.duration);
+		const doc = root.querySelector("iframe")?.contentDocument;
+		if (!doc) throw Error("Missing replay");
+		const values = [
+			...doc.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+				"input,textarea"
+			),
+		].map((f) => (f.type === "number" ? f.placeholder : f.value));
+		player.destroy();
+		return {
+			values,
+			private: JSON.stringify(evs).includes("secret"),
+			restored: quantity.stepUp === original,
+		};
+	});
+	expect(result).toEqual({
+		values: ["******", "**", "**", "***"],
+		private: false,
+		restored: true,
+	});
+});
+
+test("a focused field reused across orders keeps each edit and its notice", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<section data-replay-label="east"><input data-replay-label="code"><p role="status "></p></section>';
+		window.timeline = [];
+		window.checkoutEvents = [];
+		window.activityRecorder = window.replayApp.recordHeadless({
+			includeContext: true,
+			emit: (e) => window.timeline.push(e),
+		});
+		window.checkoutRecorder = window.replayApp.record({
+			recordInputs: "change",
+			emit: (e) => window.checkoutEvents.push(e),
+		});
+	});
+	const field = page.locator("input");
+	await field.pressSequentially("ab");
+	await field.evaluate((el) => {
+		const parent = el.parentElement;
+		if (!(el instanceof HTMLInputElement) || !parent)
+			throw Error("Missing input");
+		el.value = "";
+		parent.dataset.replayLabel = "west";
+	});
+	await field.pressSequentially("cd");
+	const { live, saved } = await page.evaluate(() => {
+		const p = document.querySelector("p");
+		if (!p) throw Error("Missing feedback");
+		p.dataset.replayLabel = "saved";
+		window.checkoutRecorder.snapshot();
+		window.activityRecorder.stop();
+		window.checkoutRecorder.stop();
+		return { live: window.timeline, saved: window.checkoutEvents };
+	});
+	const visual = [
+		...extractTimeline(saved, { includeContext: true, includeNotices: true }),
+	];
+	for (const trace of [visual, live])
+		expect(
+			trace.flatMap((e) =>
+				e.kind === "input" && e.userTriggered ? [e.target?.context] : []
+			)
+		).toEqual(["east", "west"]);
+	expect(
+		visual.flatMap((e) => (e.kind === "changes" ? (e.notices ?? []) : []))
+	).toMatchObject([{ context: "west", label: "saved", role: "status" }]);
+});
