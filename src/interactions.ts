@@ -1,7 +1,6 @@
 import type { Movement } from "./actions";
-import { observeSetter } from "./observers";
+import { incrementalEvent, observeSetter } from "./observers";
 import {
-	EVENT_INCREMENTAL_SNAPSHOT,
 	MEDIA_PAUSE,
 	MEDIA_PLAY,
 	MEDIA_RATE_CHANGE,
@@ -480,13 +479,9 @@ export function observeInteractions(
 		return;
 	}
 	const options = { capture: true, passive: true, signal };
-	const send = (data: IncrementalData, timestamp = Date.now()) => {
+	const send = (data: IncrementalData, timestamp?: number) => {
 		if (!signal.aborted) {
-			emit({
-				type: EVENT_INCREMENTAL_SNAPSHOT,
-				data,
-				timestamp,
-			});
+			emit(incrementalEvent(data, timestamp));
 		}
 	};
 

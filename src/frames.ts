@@ -16,29 +16,22 @@ import {
 	SOURCE_TOUCH_MOVE,
 } from "./codes";
 import type { ReplayEvent, SerializedNode } from "./events";
+import { incrementalEvent, sameOriginDocument } from "./observers";
 
 export interface FrameMessages {
 	ready: string;
 	snapshot: string;
 }
 
-function sameOriginDocument(win: Window) {
-	return Object.getPrototypeOf(win) === null ? null : win.document;
-}
-
 function frameAttachment(parentId: number, node: SerializedNode): ReplayEvent {
-	return {
-		type: EVENT_INCREMENTAL_SNAPSHOT,
-		timestamp: Date.now(),
-		data: {
-			source: SOURCE_MUTATION,
-			isAttachIframe: true,
-			adds: [{ parentId, nextId: null, node }],
-			attributes: [],
-			texts: [],
-			removes: [],
-		},
-	};
+	return incrementalEvent({
+		source: SOURCE_MUTATION,
+		isAttachIframe: true,
+		adds: [{ parentId, nextId: null, node }],
+		attributes: [],
+		texts: [],
+		removes: [],
+	});
 }
 
 function createFrameReceiver(
@@ -168,6 +161,7 @@ interface FrameOptions {
 	unwatch: (doc: Document) => void;
 	flushAttachments: () => void;
 	capture: (doc: Document) => SerializedNode | undefined;
+	isPrivate: (frame: HTMLIFrameElement) => boolean;
 	messages?: FrameMessages;
 }
 
@@ -181,6 +175,7 @@ export function frameConnections({
 	unwatch,
 	flushAttachments,
 	capture,
+	isPrivate,
 	messages,
 }: FrameOptions) {
 	const frameDocs = new WeakMap<HTMLIFrameElement, Document | null>();
@@ -193,11 +188,17 @@ export function frameConnections({
 	function connect(frame: HTMLIFrameElement, origin = "*") {
 		closePort(frame);
 		const win = frame.contentWindow;
-		if (!messages || !win || signal.aborted || sameOriginDocument(win)) {
+		if (
+			!messages ||
+			!win ||
+			signal.aborted ||
+			sameOriginDocument(win) ||
+			!active()
+		) {
 			return;
 		}
 		const id = idFor(frame);
-		if (!id || id < 0) {
+		if (!id || id < 0 || isPrivate(frame)) {
 			return;
 		}
 		frames.set(win, frame);
@@ -208,7 +209,9 @@ export function frameConnections({
 			if (
 				ports.get(frame) !== port1 ||
 				frame.contentWindow !== win ||
-				idFor(frame) !== id
+				!active() ||
+				idFor(frame) !== id ||
+				isPrivate(frame)
 			) {
 				return;
 			}
@@ -222,13 +225,15 @@ export function frameConnections({
 	}
 	function watchFrame(frame: HTMLIFrameElement) {
 		function load() {
-			const id = idFor(frame);
-			if (id === undefined || id < 0 || !active()) {
-				return;
-			}
 			const old = frameDocs.get(frame);
 			if (old) {
+				frameDocs.set(frame, null);
 				unwatch(old);
+			}
+			const id = idFor(frame);
+			if (id === undefined || id < 0 || !active()) {
+				closePort(frame);
+				return;
 			}
 			const win = frame.contentWindow;
 			if (!win) {

@@ -1053,6 +1053,46 @@ test("rr-mask protects public text through edits, shadow roots and class changes
 	expect(result.snapshots).toBe(3);
 });
 
+test("text edits keep whitespace and public changes, skipping identical masks", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(async () => {
+		const price = document.createTextNode("111");
+		const label = document.createTextNode("one");
+		const code = document.createTextNode("abc");
+		const article = document.createElement("article");
+		const privateArea = document.createElement("span");
+		article.setAttribute("data-replay-unmask", "");
+		privateArea.className = "rr-mask";
+		privateArea.append(code);
+		article.append(label, privateArea);
+		document.body.replaceChildren(price, article);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		price.nodeValue = "longer";
+		price.nodeValue = "222";
+		code.nodeValue = "xyz";
+		await Promise.resolve();
+		price.nodeValue = "3 3";
+		label.nodeValue = "two";
+		code.nodeValue = "abcd";
+		await Promise.resolve();
+		price.nodeValue = "4 4";
+		label.nodeValue = "one";
+		label.nodeValue = "two";
+		recorder.stop();
+		return events;
+	});
+	const batches = events.flatMap((e) =>
+		e.type === EventType.IncrementalSnapshot &&
+		e.data.source === IncrementalSource.Mutation
+			? [e.data.texts.map(({ value }) => value)]
+			: []
+	);
+	expect(batches).toEqual([["* *", "two", "****"]]);
+});
+
 test("display masking covers snapshots, inserted elements and attribute changes", async ({
 	page,
 }) => {
@@ -3757,6 +3797,36 @@ test("a failed consent check on an interaction stops capture and reports once", 
 	expect(result).toEqual({ errors: ["Error: consent unavailable"], after: 0 });
 });
 
+test("a selection delivery failure during startup releases the field setters", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const setter = () =>
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+		const original = setter();
+		document.getSelection()?.selectAllChildren(document.body);
+		try {
+			window.replayApp
+				.record({
+					emit(event) {
+						if (event.type === 3 && event.data.source === 14) {
+							throw new Error("selection rejected");
+						}
+					},
+				})
+				.stop();
+		} catch (error) {
+			return { error: String(error), restored: setter() === original };
+		}
+		return null;
+	});
+	expect(result).toEqual({
+		error: "Error: selection rejected",
+		restored: true,
+	});
+});
+
 test("a snapshot veto keeps the observer, but a failing hook releases it", async ({
 	page,
 }) => {
@@ -3912,6 +3982,68 @@ test("headless movement drains pending samples at stop and discards them at abor
 	expect(result).toEqual([[11, 31], [11]]);
 });
 
+test("private regions cover nested frame documents, edits and interactions", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const host = document.createElement("section");
+		host.className = "rr-mask";
+		document.body.append(host);
+		function frame(parent: Element) {
+			const el = parent.ownerDocument.createElement("iframe");
+			parent.append(el);
+			if (!el.contentDocument) {
+				throw new Error("Missing frame");
+			}
+			return el.contentDocument.body;
+		}
+		const inner = frame(frame(host));
+		inner.innerHTML =
+			'<button data-replay-unmask>private-order</button><meter value="71694"></meter>';
+		const button = inner.querySelector("button");
+		const meter = inner.querySelector("meter");
+		if (!button?.firstChild || !meter) {
+			throw new Error("Missing controls");
+		}
+		const events: ReplayEvent[] = [];
+		let active = true;
+		const recorder = window.replayApp.record({
+			recordIframes: true,
+			maskText: false,
+			active: () => active,
+			emit: (event) => events.push(event),
+		});
+		button.firstChild.nodeValue = "private-update";
+		meter.setAttribute("value", "73591");
+		await Promise.resolve();
+		active = false;
+		host.className = "rr-block";
+		await Promise.resolve();
+		active = true;
+		button.id = "private-id";
+		button.click();
+		await Promise.resolve();
+		button.removeAttribute("id");
+		meter.removeAttribute("value");
+		host.className = "";
+		button.textContent = "Continue";
+		await Promise.resolve();
+		button.click();
+		recorder.stop();
+		return {
+			capture: JSON.stringify(events),
+			clicks: [...window.replayApp.replayActions(events)].filter(
+				(event) => event.kind === "click"
+			).length,
+		};
+	});
+	expect(result.capture).toContain("*************");
+	expect(result.capture).toContain("Continue");
+	expect(result.capture).not.toMatch(/private-|71694|73591/);
+	expect(result.clicks).toBe(1);
+});
+
 test("a frame can cross origins and return without leaking content or raising page errors", async ({
 	page,
 }) => {
@@ -3937,6 +4069,18 @@ test("a frame can cross origins and return without leaking content or raising pa
 		const first = navigate("/frame/start");
 		document.body.append(frame);
 		await first;
+		const nested = frame.contentDocument?.createElement("iframe");
+		if (!nested) {
+			throw new Error("Missing outer frame");
+		}
+		nested.ownerDocument.body.append(nested);
+		const field = nested.contentDocument?.createElement("input");
+		if (!field) {
+			throw new Error("Missing inner frame");
+		}
+		const input: object = Object.getPrototypeOf(field);
+		const setter = () => Object.getOwnPropertyDescriptor(input, "value")?.set;
+		const original = setter();
 		const events: ReplayEvent[] = [];
 		const recorder = window.replayApp.record({
 			emit: (event) => events.push(event),
@@ -3945,7 +4089,9 @@ test("a frame can cross origins and return without leaking content or raising pa
 			maskText: false,
 		});
 		const start = events.length - 1;
+		const watching = setter() !== original;
 		await navigate("https://embed.example.test/frame/other");
+		const released = setter() === original;
 		const away = events.length - 1;
 		await navigate("/frame/return");
 		recorder.stop();
@@ -3962,8 +4108,15 @@ test("a frame can cross origins and return without leaking content or raising pa
 				?.textContent;
 		});
 		player.destroy();
-		return { pages, leaked: JSON.stringify(events).includes("Page private") };
+		return {
+			pages,
+			watching,
+			released,
+			leaked: JSON.stringify(events).includes("Page private"),
+		};
 	});
+	expect(result.watching).toBe(true);
+	expect(result.released).toBe(true);
 	expect(result.leaked).toBe(false);
 	expect(errors).toEqual([]);
 	expect(result.pages).toEqual([
@@ -4068,15 +4221,27 @@ test("a cooperating frame keeps sibling order, CSS declarations and action targe
 			},
 			{ type: 3, timestamp: 5, data: { source: 2, id: 7, type: 2 } },
 		];
-		frame.srcdoc = `<script>addEventListener("message",e=>{if(e.data.type==="read") for(const item of ${JSON.stringify(child)}) e.ports[0].postMessage(item)})</script>`;
+		frame.className = "rr-mask";
+		frame.srcdoc = `<script>
+			let requests = 0;
+			addEventListener("message", e => {
+				if (e.data.type === "count") e.ports[0].postMessage(requests);
+				if (e.data.type === "wake") parent.postMessage({ type: "ready" }, "*");
+				if (e.data.type !== "read") return;
+				requests++;
+				for (const item of ${JSON.stringify(child)}) e.ports[0].postMessage(item);
+			});
+		</script>`;
 		const loaded = new Promise<void>((resolve) =>
 			frame.addEventListener("load", () => resolve(), { once: true })
 		);
 		document.body.append(frame);
 		await loaded;
 		const events: ReplayEvent[] = [];
-		const complete = Promise.withResolvers<void>();
+		let active = true;
+		let complete = Promise.withResolvers<void>();
 		const recorder = window.replayApp.record({
+			active: () => active,
 			recordIframes: true,
 			frameMessages: { ready: "ready", snapshot: "read" },
 			emit: (e) => {
@@ -4086,19 +4251,54 @@ test("a cooperating frame keeps sibling order, CSS declarations and action targe
 				}
 			},
 		});
+		function requests() {
+			const { port1, port2 } = new MessageChannel();
+			return new Promise<number>((resolve) => {
+				port1.onmessage = (event) => {
+					port1.close();
+					resolve(event.data);
+				};
+				frame.contentWindow?.postMessage({ type: "count" }, "*", [port2]);
+			});
+		}
+		const requestsWhileMasked = await requests();
+		frame.className = "";
 		await complete.promise;
+		active = false;
+		await new Promise<void>((resolve) => {
+			function ready(event: MessageEvent) {
+				if (
+					event.source === frame.contentWindow &&
+					event.data?.type === "ready"
+				) {
+					window.removeEventListener("message", ready);
+					resolve();
+				}
+			}
+			window.addEventListener("message", ready);
+			frame.contentWindow?.postMessage({ type: "wake" }, "*");
+		});
+		const requestsAfterPause = await requests();
+		active = true;
+		complete = Promise.withResolvers<void>();
+		recorder.snapshot();
+		await complete.promise;
+		const requestsAfterResume = await requests();
 		recorder.stop();
 		const root = document.createElement("aside");
 		document.body.append(root);
 		const player = window.replayApp.createPlayer({ root, events });
 		player.seek(player.duration);
-		const click = [...window.replayApp.extractTimeline(events)].find(
+		const click = [...window.replayApp.extractTimeline(events)].findLast(
 			(e) => e.kind === "click"
 		);
 		const button = click && player.getNode(click.nodeId);
 		const state =
 			button?.nodeType === 1 && button.ownerDocument?.querySelector("button");
 		const value = state && {
+			requestsWhileMasked,
+			requestsAfterPause,
+			requestsAfterResume,
 			target: click?.target,
 			sibling: state.nextElementSibling?.localName,
 			color: getComputedStyle(state).color,
@@ -4108,6 +4308,9 @@ test("a cooperating frame keeps sibling order, CSS declarations and action targe
 		return value;
 	});
 	expect(result).toMatchObject({
+		requestsWhileMasked: 0,
+		requestsAfterPause: 1,
+		requestsAfterResume: 2,
 		target: { label: "confirm" },
 		sibling: "label",
 		color: "rgb(0, 0, 255)",

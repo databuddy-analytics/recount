@@ -260,10 +260,10 @@ describe("cleanRecorderEvent", () => {
 	test("cleans addresses inside inline styles, keeping inlined images", () => {
 		const icon = "url(data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)";
 		const node = element({
-			style: `background: url("/avatars/jane.png?token=secret"), ${icon}; width: 10px`,
+			style: `background: url("/avatars/user's (2).png?token=secret"), ${icon}; mask: url('#local')`,
 		});
 		expect(cleanElement(node).attributes?.style).toBe(
-			`background: url("/avatars/jane.png"), ${icon}; width: 10px`
+			`background: url("/avatars/user's%20(2).png"), ${icon}; mask: url('#local')`
 		);
 		const cleaned = cleanRecorderEvent({
 			type: EventType.IncrementalSnapshot,
@@ -279,7 +279,7 @@ describe("cleanRecorderEvent", () => {
 						attributes: {
 							style: {
 								"background-image": [
-									"url(/avatars/jane.png?token=secret)",
+									"url('/avatars/user(2).png?token=secret'), url(/logo?token=secret), url( /draft icon.png?token=secret )",
 									"important",
 								],
 							},
@@ -288,7 +288,35 @@ describe("cleanRecorderEvent", () => {
 				],
 			},
 		});
-		expect(JSON.stringify(cleaned)).not.toContain("token=secret");
+		const output = JSON.stringify(cleaned);
+		expect(output).toContain("/avatars/user(2).png");
+		expect(output).toContain("/draft%20icon.png");
+		expect(output).not.toContain("token=secret");
+	});
+
+	test("cleans image-set candidates without rewriting CSS strings or MIME types", () => {
+		const style = `background: image-set("/a(1).png?secret" 1x type("image/png"), url("/b?secret") 2x, '/c?secret' 3x); font: 16px Arial, "Open Sans"`;
+		expect(cleanElement(element({ style })).attributes?.style).toBe(
+			`background: image-set("/a(1).png" 1x type("image/png"), url("/b") 2x, '/c' 3x); font: 16px Arial, "Open Sans"`
+		);
+		const event = cleanRecorderEvent({
+			type: EventType.IncrementalSnapshot,
+			timestamp: 1,
+			data: {
+				source: IncrementalSource.StyleDeclaration,
+				id: 1,
+				index: [0],
+				set: {
+					property: "background",
+					value: `-webkit-image-set('https://cdn.test/logo?secret' 1x, "https://cdn.test/logo2#id" 2x)`,
+				},
+			},
+		});
+		expect(event?.data).toMatchObject({
+			set: {
+				value: `-webkit-image-set('https://cdn.test/logo' 1x, "https://cdn.test/logo2" 2x)`,
+			},
+		});
 	});
 
 	test("preserves styles, selectors and native stylesheet updates", () => {

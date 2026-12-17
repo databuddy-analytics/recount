@@ -76,7 +76,9 @@ const URL_ATTRIBUTES = new Set([
 const LOCAL_RESOURCE = /^#[a-zA-Z_][\w.:-]*$/;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
-const CSS_URL = /url\(\s*(["']?)([^"')]*)\1\s*\)/gi;
+const CSS_RESOURCE = /(?:url|image-set)\(/i;
+const CSS_TOKEN =
+	/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|url\(((?:[^"'()\\]|\\.)*)\)|(?:url|image-set)?\(|\)|\\./gis;
 
 export function maskInput(value: string): string {
 	return "*".repeat(value.length);
@@ -142,11 +144,32 @@ export function cleanStyleUrls(
 	maskPath?: MaskPath,
 	base?: string
 ): string {
-	return style.replace(CSS_URL, (match, quote: string, url: string) =>
-		url.startsWith("data:image/") || LOCAL_RESOURCE.test(url)
-			? match
-			: `url(${quote}${cleanReplayUrl(url, maskPath, base)}${quote})`
-	);
+	if (!CSS_RESOURCE.test(style)) {
+		return style;
+	}
+	function clean(url: string) {
+		return url.startsWith("data:image/") || LOCAL_RESOURCE.test(url)
+			? url
+			: cleanReplayUrl(url, maskPath, base);
+	}
+	const resources: boolean[] = [];
+	return style.replace(CSS_TOKEN, (token, bare: string | undefined) => {
+		if (bare !== undefined) {
+			return `url(${clean(bare.trim())})`;
+		}
+		const first = token[0];
+		if (first === '"' || first === "'") {
+			return resources[resources.length - 1]
+				? first + clean(token.slice(1, -1)) + first
+				: token;
+		}
+		if (token === ")") {
+			resources.pop();
+		} else if (token.endsWith("(") && first !== "\\") {
+			resources.push(token !== "(");
+		}
+		return token;
+	});
 }
 
 function cleanStyleObject(

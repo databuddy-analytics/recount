@@ -1,8 +1,4 @@
-import {
-	EVENT_INCREMENTAL_SNAPSHOT,
-	SOURCE_ADOPTED_STYLE_SHEET,
-	SOURCE_STYLE_SHEET_RULE,
-} from "./codes";
+import { SOURCE_ADOPTED_STYLE_SHEET, SOURCE_STYLE_SHEET_RULE } from "./codes";
 import {
 	CSS_IMPORT,
 	isImportRule,
@@ -11,12 +7,12 @@ import {
 	sheetText,
 } from "./capture";
 import type { IncrementalData, ReplayEvent } from "./events";
-import { observeMethod, observeSetter } from "./observers";
+import { incrementalEvent, observeMethod, observeSetter } from "./observers";
 import { cleanStyleUrls, type MaskPath } from "./privacy";
 
 type RulePatch = Pick<
 	Extract<IncrementalData, { source: typeof SOURCE_STYLE_SHEET_RULE }>,
-	"adds" | "removes"
+	"adds" | "removes" | "replaceSync"
 >;
 type Root = Document | ShadowRoot;
 export type DocumentStyles = ReturnType<typeof observeStyles>;
@@ -84,16 +80,14 @@ function observeStyles(
 			roots.add(root);
 			styleIds.push(styleId);
 		}
-		emit({
-			type: EVENT_INCREMENTAL_SNAPSHOT,
-			timestamp: Date.now(),
-			data: {
+		emit(
+			incrementalEvent({
 				source: SOURCE_ADOPTED_STYLE_SHEET,
 				id,
 				styles: styles.length ? styles : undefined,
 				styleIds,
-			},
-		});
+			})
+		);
 	}
 	function sheetTarget(
 		sheet: CSSStyleSheet
@@ -140,22 +134,16 @@ function observeStyles(
 		owner: NonNullable<ReturnType<typeof sheetTarget>>,
 		patch?: RulePatch
 	) {
-		if (patch && beginEdit(sheet)) {
-			emit({
-				type: EVENT_INCREMENTAL_SNAPSHOT,
-				timestamp: Date.now(),
-				data: { source: SOURCE_STYLE_SHEET_RULE, ...owner, ...patch },
-			});
-			return;
+		if (!patch || !beginEdit(sheet)) {
+			const replaceSync = sheetText(sheet, maskPath);
+			if (replaceSync === undefined) {
+				return;
+			}
+			patch = { replaceSync };
 		}
-		const replaceSync = sheetText(sheet, maskPath);
-		if (replaceSync !== undefined) {
-			emit({
-				type: EVENT_INCREMENTAL_SNAPSHOT,
-				timestamp: Date.now(),
-				data: { source: SOURCE_STYLE_SHEET_RULE, ...owner, replaceSync },
-			});
-		}
+		emit(
+			incrementalEvent({ source: SOURCE_STYLE_SHEET_RULE, ...owner, ...patch })
+		);
 	}
 	function flush() {
 		if (signal.aborted) {

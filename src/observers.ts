@@ -1,6 +1,16 @@
+import { EVENT_INCREMENTAL_SNAPSHOT } from "./codes";
+import type { IncrementalData, ReplayEvent } from "./events";
+
 export const BLOCK_CLASS = /(?:^|[\t\n\f\r ])rr-block(?:$|[\t\n\f\r ])/;
 export const MASK_CLASS = /(?:^|[\t\n\f\r ])rr-mask(?:$|[\t\n\f\r ])/;
 export const BLOCKED = "[data-replay-block],.rr-block";
+
+export function incrementalEvent(
+	data: IncrementalData,
+	timestamp = Date.now()
+): ReplayEvent {
+	return { type: EVENT_INCREMENTAL_SNAPSHOT, timestamp, data };
+}
 
 export function recordingGuard(
 	config: { active?: () => boolean },
@@ -23,6 +33,11 @@ export function recordingGuard(
 export function isElement(node: Node): node is Element {
 	return node.nodeType === 1;
 }
+
+export function sameOriginDocument(win: Window) {
+	return Object.getPrototypeOf(win) === null ? null : win.document;
+}
+
 export function isShadowRoot(node: Node): node is ShadowRoot {
 	return node.nodeType === 11 && "host" in node;
 }
