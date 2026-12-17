@@ -619,6 +619,13 @@ test("missing sibling anchors still restore descendants in either arrival order"
 						},
 						{ parentId: 110, nextId: 112, node: summary(111, "active") },
 						{ parentId: 110, nextId: 113, node: summary(112, "other") },
+						{ parentId: 110, nextId: 115, node: summary(114, "saved") },
+						{
+							parentId: 110,
+							previousId: 114,
+							nextId: null,
+							node: summary(115, "latest"),
+						},
 						{
 							parentId: body.id,
 							nextId: null,
@@ -670,7 +677,7 @@ test("missing sibling anchors still restore descendants in either arrival order"
 	const expected = [
 		"Tea",
 		["header", "nav", "article"],
-		["active", "other", "old"],
+		["active", "other", "old", "saved", "latest"],
 		["active"],
 	];
 	expect(result).toEqual([expected, expected]);
@@ -5837,6 +5844,41 @@ test("headless moves precede validation, route changes and connection events", a
 		return events.map((e) => (e.kind === "move" ? e.x : e.kind));
 	});
 	expect(trace).toEqual(["page", 1, 2, "invalid", 3, "page", 4, "connection"]);
+});
+
+test("a scroll callback can flush a second pane without repeating the first", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	const trace = await page.evaluate(() => {
+		function pane(label: string) {
+			const el = document.body.appendChild(document.createElement("section"));
+			el.dataset.replayLabel = label;
+			return el;
+		}
+		const first = pane("first");
+		const second = pane("second");
+		const log: (string | undefined)[] = [];
+		const recorder = window.replayApp.recordHeadless({
+			emit(event) {
+				if (event.kind === "scroll") {
+					log.push(event.target?.label);
+					if (log.length === 1) {
+						second.dispatchEvent(new Event("scroll"));
+						window.dispatchEvent(new Event("offline"));
+					}
+				} else if (event.kind === "connection") {
+					log.push(event.kind);
+				}
+			},
+		});
+		first.dispatchEvent(new Event("scroll"));
+		recorder.stop();
+		return log;
+	});
+	expect(trace).toEqual(["first", "second", "connection"]);
 });
 
 test("headless movement drains at stop and drops samples after abort or blocking", async ({

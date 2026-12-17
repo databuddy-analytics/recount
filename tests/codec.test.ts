@@ -741,13 +741,20 @@ test("the first summary follows text anchors and previous-sibling insertions", (
 				{ parentId: 1, id: 4 },
 			],
 		}),
+		mutation({
+			removes: [{ parentId: 1, id: 3 }],
+			adds: [
+				{ parentId: 1, nextId: 6, node: summary(5, "ready") },
+				{ parentId: 1, previousId: 5, nextId: null, node: summary(6, "old") },
+			],
+		}),
 	];
 	const notices = [
 		...extractTimeline(events, { includeNotices: true }),
 	].flatMap((e) =>
 		e.kind === "changes" ? (e.notices?.map((n) => n.label) ?? []) : []
 	);
-	expect(notices).toEqual(["latest", "history"]);
+	expect(notices).toEqual(["latest", "history", "ready"]);
 });
 
 test("cyclic notice ancestry rejects the recording instead of guessing visibility", () => {

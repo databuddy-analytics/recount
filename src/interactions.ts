@@ -622,17 +622,18 @@ export function observeActivity(
 		}
 	}
 	if (config.recordScroll !== false) {
-		const pending = new Map<
+		let pending = new Map<
 			Node,
 			{ id: number; x: number; y: number; control?: ActionTarget }
 		>();
 		const scroll = sampleChanges(scrollInterval, signal, () => {
-			for (const [target, { id, x, y, control }] of pending) {
+			const batch = pending;
+			pending = new Map();
+			for (const [target, { id, x, y, control }] of batch) {
 				if (idFor(target, "queued") === id) {
 					send({ source: SOURCE_SCROLL, id, x, y }, control);
 				}
 			}
-			pending.clear();
 		});
 		flushScroll = (affected) => {
 			if (!affected) {

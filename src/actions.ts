@@ -68,26 +68,28 @@ export function applyAdditions(
 	}
 
 	const ready = adds.slice(index);
-	const pending = new Map<number, Additions | null>();
-	for (const { node } of ready) {
-		visitIds(node, (id) => pending.set(id, null));
+	const pending = new Map<
+		number,
+		{ nextId: number | null; waiting?: Additions }
+	>();
+	for (const { node, nextId } of ready) {
+		visitIds(node, (id) =>
+			pending.set(id, { nextId: id === node.id ? nextId : null })
+		);
 	}
 	for (const add of ready) {
-		const dependency = pending.has(add.parentId)
-			? add.parentId
-			: (add.nextId ?? add.previousId);
-		if (dependency != null && pending.has(dependency)) {
-			const waiting = pending.get(dependency);
-			if (waiting) {
-				waiting.push(add);
-			} else {
-				pending.set(dependency, [add]);
-			}
+		const anchor = add.nextId ?? add.previousId;
+		const sibling = anchor == null ? undefined : pending.get(anchor);
+		const reciprocal = add.nextId == null && sibling?.nextId === add.node.id;
+		const dependency =
+			pending.get(add.parentId) ?? (reciprocal ? undefined : sibling);
+		if (dependency) {
+			(dependency.waiting ??= []).push(add);
 			continue;
 		}
 		insert(add);
 		visitIds(add.node, (id) => {
-			const waiting = pending.get(id);
+			const waiting = pending.get(id)?.waiting;
 			pending.delete(id);
 			if (waiting) {
 				for (const item of waiting) {
