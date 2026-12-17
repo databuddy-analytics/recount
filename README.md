@@ -6,7 +6,7 @@ Record browser sessions for [visual playback](#visual-replay) or [a timeline an 
 npm install @databuddy/replay
 ```
 
-[Databuddy](https://www.databuddy.cc) records its customers' sessions with Recount. [How it compares with rrweb](https://www.databuddy.cc/blog/recount-vs-rrweb). The package is published from this repository's [release workflow](.github/workflows/release.yml) with npm provenance, so each version on npm links back to the commit it was built from.
+[Databuddy](https://www.databuddy.cc) records its customers' sessions with Recount. [How it compares with rrweb](https://www.databuddy.cc/blog/recount-vs-rrweb). Starting with 1.1.0, npm provenance links each release to its source commit and [build workflow](https://github.com/databuddy-analytics/recount/blob/main/.github/workflows/release.yml).
 
 | Import from `@databuddy/replay` | What you get | Minified JS | Gzip |
 | --- | --- | ---: | ---: |
@@ -299,7 +299,7 @@ We also recorded the rollout with rrweb 2.4.0. Reading either recorder's events 
 
 Both packed files decoded to their original event arrays. The recorder determines which events exist. Packing alone cut the gzipped rrweb recording by **55.7%**.
 
-Strict 1.0.0 and 1.0.1 readers reject the optional [context and notices fields](format/README.md#timeline). Leave both options off for those readers.
+The strict 1.0.0 reader rejects the optional [context and notices fields](format/README.md#timeline). Leave both options off when exporting timelines for that reader.
 
 ### Did the error replace the status?
 
@@ -408,6 +408,6 @@ Install with `bun install --frozen-lockfile`, then run `bun run build` for a sel
 
 Tests round-trip all 28 [rrweb 2.4.0 event streams](https://github.com/rrweb-io/rrweb/tree/rrweb%402.4.0/packages/rrweb/test/events). Selected browser assertions cover seeking, rewinding and single-event chunks. To refresh `tests/rrweb.json`, serialize each upstream array with `Date.now()` fixed at zero. Use filenames for default exports and export names for named arrays. Keep the MIT notice.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+See [CONTRIBUTING.md](https://github.com/databuddy-analytics/recount/blob/main/CONTRIBUTING.md) to propose a change and [SECURITY.md](https://github.com/databuddy-analytics/recount/blob/main/SECURITY.md) to report a vulnerability privately.
 
 [MIT license](LICENSE)
