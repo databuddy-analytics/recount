@@ -1,15 +1,27 @@
 import { deepStrictEqual, ok } from "node:assert";
 import { cpus } from "node:os";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import {
+	brotliCompressSync,
+	brotliDecompressSync,
+	constants,
+	deflateRawSync,
+	gunzipSync,
+	gzipSync,
+	inflateRawSync,
+	zstdCompressSync,
+	zstdDecompressSync,
+} from "node:zlib";
 import { chromium, type Page } from "@playwright/test";
 import { decodeReplay, encodeReplay } from "../src/codec";
 import {
 	EventType,
 	IncrementalSource,
+	NodeType,
 	type ReplayEvent,
 	type SerializedNode,
 } from "../src/events";
+import { extractTimeline } from "../src/headless";
 import fixtures from "./rrweb.json" with { type: "json" };
 import { catalogEvents, motionEvents } from "./workloads";
 
@@ -18,6 +30,8 @@ declare global {
 		workload: () => void;
 		recount: typeof import("../src/record").record;
 		rrweb: typeof import("rrweb-record-baseline").record;
+		player: typeof import("../src/player").createPlayer;
+		rrwebPlayer: typeof import("rrweb-replay-baseline").Replayer;
 	}
 }
 
@@ -131,6 +145,52 @@ async function startup(page: Page, rows: number) {
 	);
 }
 
+async function snapshotHeap(page: Page, recorder: "rrweb" | "recount") {
+	const count = 32;
+	const snapshots = await page.evaluateHandle(
+		({ recorder, count, fullSnapshot }) => {
+			const held: SerializedNode[] = [];
+			const emit = (event: ReplayEvent) => {
+				if (event.type === fullSnapshot) held.push(event.data.node);
+			};
+			for (let i = 0; i <= count; i++) {
+				const stop =
+					recorder === "recount"
+						? window.recount({ emit, maskText: false }).stop
+						: window.rrweb({ emit, maskAllInputs: true });
+				if (!stop) throw new Error(`${recorder} did not start`);
+				stop();
+			}
+			// rrweb's mirror keeps the last snapshot alive after stop().
+			held.pop();
+			if (held.length !== count || new Set(held).size !== count) {
+				throw new Error(
+					`${recorder} did not return ${count} distinct snapshots`
+				);
+			}
+			return held;
+		},
+		{ recorder, count, fullSnapshot: EventType.FullSnapshot }
+	);
+	const session = await page.context().newCDPSession(page);
+	async function heap() {
+		await session.send("HeapProfiler.collectGarbage");
+		return (await session.send("Runtime.getHeapUsage")).usedSize;
+	}
+	try {
+		const retained = await heap();
+		await snapshots.evaluate((held) => {
+			held.length = 0;
+		});
+		const bytes = retained - (await heap());
+		ok(bytes > 0, `Could not measure the ${recorder} snapshots`);
+		return Math.round(bytes / count);
+	} finally {
+		await snapshots.dispose();
+		await session.detach();
+	}
+}
+
 function percentiles(samples: number[]) {
 	samples.sort((a, b) => a - b);
 	const at = (p: number) => {
@@ -141,8 +201,23 @@ function percentiles(samples: number[]) {
 	return { median: at(0.5), p95: at(0.95) };
 }
 
+function compareTimes(times: Record<"rrweb" | "recount", number[]>) {
+	const rrweb = percentiles(times.rrweb);
+	const recount = percentiles(times.recount);
+	console.table({
+		median: compare(rrweb.median, recount.median),
+		p95: compare(rrweb.p95, recount.p95),
+	});
+}
+
 async function updates(page: Page, layout: "end" | "each") {
-	await page.setContent("<!doctype html><main></main>");
+	await page.setContent(`<!doctype html><style>
+		body { margin: 0 }
+		article { height: 32px; display: flex; align-items: center }
+		span { width: 140px }
+		strong { width: 72px }
+		button:hover { background: coral }
+	</style><main></main>`);
 	return page.evaluate(
 		async ({ incremental, mutation, layout }) => {
 			const product = (id: number) =>
@@ -155,7 +230,7 @@ async function updates(page: Page, layout: "end" | "each") {
 				rrweb: [],
 				recount: [],
 			};
-			const bytes = { rrweb: 0, recount: 0 };
+			const recordings = { rrweb: "", recount: "" };
 			const main = document.querySelector("main");
 			if (!main) {
 				throw new Error("Missing catalog");
@@ -238,20 +313,109 @@ async function updates(page: Page, layout: "end" | "each") {
 							`${name} did not record every update within the timing window`
 						);
 					}
-					if (!bytes[name]) {
-						bytes[name] = new TextEncoder().encode(
-							JSON.stringify(events)
-						).length;
-					}
+					recordings[name] ||= JSON.stringify(events);
 				}
 			}
-			return { times, bytes };
+			return { times, recordings };
 		},
 		{
 			incremental: EventType.IncrementalSnapshot,
 			mutation: IncrementalSource.Mutation,
 			layout,
 		}
+	);
+}
+
+async function maskedPrices(page: Page, property: "data" | "textContent") {
+	await page.goto("https://bench.test/");
+	await loadScript(page, "recount");
+	await loadScript(page, "rrweb");
+	await loadScript(page, "player");
+	await page.setContent('<!doctype html><main class="rr-mask"></main>');
+	const results = await page.evaluate(
+		async ({ property, incremental, mutation }) => {
+			const main = document.querySelector("main");
+			if (!main) {
+				throw new Error("Missing prices");
+			}
+			const price = (i: number, tick: number) =>
+				`$${((9900 + i * 2 + tick) / 100).toFixed(2)}`;
+			const results = [];
+			for (const recorder of ["rrweb", "recount"]) {
+				main.replaceChildren();
+				const prices = Array.from({ length: 100 }, (_, i) => {
+					const span = document.createElement("span");
+					main.append(span);
+					const text = span.appendChild(document.createTextNode(price(i, 0)));
+					return { text, span };
+				});
+				const events: ReplayEvent[] = [];
+				const playback: ReplayEvent[] = [];
+				let edits = 0;
+				let tick = 0;
+				function emit(event: ReplayEvent) {
+					events.push(event);
+					playback.push({ ...event, timestamp: tick });
+					if (event.type === incremental && event.data.source === mutation) {
+						edits += event.data.texts.length + event.data.adds.length;
+					}
+				}
+				const stop =
+					recorder === "rrweb"
+						? window.rrweb({ emit, maskAllInputs: true })
+						: window.recount({ emit }).stop;
+				if (!stop) {
+					throw new Error(`${recorder} did not start`);
+				}
+				for (tick = 1; tick <= 60; tick++) {
+					prices.forEach(({ text, span }, i) => {
+						if (property === "data") {
+							text.data = price(i, tick);
+						} else {
+							span.textContent = price(i, tick);
+						}
+					});
+					await Promise.resolve();
+				}
+				stop();
+				const player = window.player({ root: document.body, events: playback });
+				const doc = document.querySelector("iframe")?.contentDocument;
+				for (let at = 0; at <= 60; at++) {
+					player.seek(at);
+					const labels = doc?.querySelectorAll("main span");
+					if (
+						labels?.length !== prices.length ||
+						[...labels].some(
+							(label, i) =>
+								label.textContent !== "*".repeat(price(i, at).length)
+						)
+					) {
+						throw new Error(
+							`${recorder} recorded the wrong price mask at tick ${at}`
+						);
+					}
+				}
+				player.destroy();
+				results.push({ recorder, edits, json: JSON.stringify(events) });
+			}
+			return results;
+		},
+		{
+			property,
+			incremental: EventType.IncrementalSnapshot,
+			mutation: IncrementalSource.Mutation,
+		}
+	);
+	console.log(
+		`100 masked prices × 60 ticks via ${property} · raw JSON and default gzip bytes`
+	);
+	console.table(
+		results.map(({ recorder, edits, json }) => ({
+			recorder,
+			edits,
+			bytes: Buffer.byteLength(json),
+			gzip: gzipSync(json).length,
+		}))
 	);
 }
 
@@ -269,7 +433,271 @@ const scripts = {
 	dom: await bundle("../dist/dom.js", "recordDOM"),
 	headless: await bundle("../dist/headless.js", "recordHeadless"),
 	timeline: await bundle("../dist/headless.js", "extractTimeline"),
+	actions: await bundle("../dist/events.js", "replayActions"),
 };
+
+function loadScript(page: Page, name: keyof typeof scripts) {
+	return page.addScriptTag({
+		content: `${scripts[name]}\nwindow.${name} = window.entry;`,
+	});
+}
+
+function medianMs(run: () => unknown) {
+	const samples: number[] = [];
+	for (let i = -5; i < 31; i++) {
+		const start = performance.now();
+		run();
+		const elapsed = performance.now() - start;
+		if (i >= 0) {
+			samples.push(elapsed);
+		}
+	}
+	return percentiles(samples).median.toFixed(3);
+}
+
+function compression(rrweb: string, recount: string) {
+	const events: ReplayEvent[] = JSON.parse(recount);
+	const packed = encodeReplay(events);
+	deepStrictEqual(decodeReplay(packed), events);
+	const timeline = () => Array.from(extractTimeline(events));
+	deepStrictEqual(
+		Array.from(extractTimeline(decodeReplay(packed))),
+		timeline()
+	);
+	console.log(
+		"Catalog · median ms in Bun · trees and events already in memory"
+	);
+	console.table({
+		pack: medianMs(() => encodeReplay(events)),
+		unpack: medianMs(() => decodeReplay(packed)),
+		timeline: medianMs(timeline),
+	});
+
+	const input = Buffer.from(packed);
+	function measure(
+		encode: (data: Buffer) => Buffer,
+		decode: (data: Buffer) => Buffer
+	) {
+		function checked(data: Buffer) {
+			const compressed = encode(data);
+			deepStrictEqual(decode(compressed), data);
+			return compressed;
+		}
+		const compressed = checked(input);
+		return {
+			rrweb: checked(Buffer.from(rrweb)).length,
+			recount: checked(Buffer.from(recount)).length,
+			packed: compressed.length,
+			compress: medianMs(() => encode(input)),
+			decompress: medianMs(() => decode(compressed)),
+		};
+	}
+	function brotli(quality: number) {
+		return measure(
+			(data) =>
+				brotliCompressSync(data, {
+					params: { [constants.BROTLI_PARAM_QUALITY]: quality },
+				}),
+			brotliDecompressSync
+		);
+	}
+	function zstd(level: number) {
+		return measure(
+			(data) =>
+				zstdCompressSync(data, {
+					params: { [constants.ZSTD_c_compressionLevel]: level },
+				}),
+			zstdDecompressSync
+		);
+	}
+	console.log(
+		"Catalog · bytes · median compression and decompression ms on packed data"
+	);
+	console.table({
+		raw: {
+			rrweb: Buffer.byteLength(rrweb),
+			recount: Buffer.byteLength(recount),
+			packed: input.length,
+		},
+		gzip: measure(gzipSync, gunzipSync),
+		deflateRaw: measure(deflateRawSync, inflateRawSync),
+		brotli4: brotli(4),
+		brotli10: brotli(10),
+		brotli11: brotli(11),
+		zstd1: zstd(1),
+		zstd3: zstd(3),
+	});
+}
+
+function scrubCatalog(events: ReplayEvent[]) {
+	const snapshot = events.find(
+		(event) => event.type === EventType.FullSnapshot
+	);
+	ok(snapshot);
+	const buttons: number[] = [];
+	function visit(node: SerializedNode) {
+		if (node.type === NodeType.Element && node.tagName === "button") {
+			buttons.push(node.id);
+		}
+		if ("childNodes" in node) {
+			node.childNodes.forEach(visit);
+		}
+	}
+	visit(snapshot.data.node);
+	const track = events.slice(0, events.indexOf(snapshot) + 1);
+	for (const [i, id] of buttons.slice(0, 100).entries()) {
+		const timestamp = snapshot.timestamp + i * 50;
+		const type = EventType.IncrementalSnapshot;
+		track.push({
+			type,
+			timestamp,
+			data: {
+				source: IncrementalSource.MouseMove,
+				positions: [
+					{ id, x: 225 + (i % 15), y: i % 2 ? 48 : 16, timeOffset: 0 },
+				],
+			},
+		});
+		if (i % 2 === 0) {
+			track.push({
+				type,
+				timestamp,
+				data: {
+					source: IncrementalSource.Scroll,
+					id: snapshot.data.node.id,
+					x: 0,
+					y: 32 * i,
+				},
+			});
+		}
+	}
+	return track;
+}
+
+async function playback(page: Page, recording: string, scrub: boolean) {
+	await page.goto("https://bench.test/");
+	await loadScript(page, "player");
+	await loadScript(page, "rrwebPlayer");
+	const catalog: ReplayEvent[] = JSON.parse(recording);
+	for (const [index, event] of catalog.entries()) {
+		event.timestamp = 100 + Math.max(0, index - 1) * 50;
+	}
+	const args = {
+		source: JSON.stringify(scrub ? scrubCatalog(catalog) : catalog),
+		scrub,
+	};
+	const times = await page.evaluate(async ({ source, scrub }) => {
+		const events: ReplayEvent[] = JSON.parse(source);
+		const offsets = scrub
+			? [4400, 1200, 3800, 300, 4700, 500, 2200, 1400]
+			: [0, 1250, 2500, 3750, 4999, 500, 4250, 1500];
+		const left = document.createElement("div");
+		const right = document.createElement("div");
+		document.body.append(left, right);
+		const rrweb = new window.rrwebPlayer(
+			events.map((event) => JSON.stringify(event)),
+			{
+				root: left,
+				unpackFn: JSON.parse,
+				mouseTail: false,
+				triggerFocus: false,
+				skipInactive: false,
+			}
+		);
+		const recount = window.player({ root: right, events });
+		const times: Record<"rrweb" | "recount", number[]> = {
+			rrweb: [],
+			recount: [],
+		};
+		const players = [
+			{
+				root: left,
+				seek: (at: number) => rrweb.pause(at + 1),
+				samples: times.rrweb,
+			},
+			{ root: right, seek: recount.seek, samples: times.recount },
+		];
+		try {
+			await new Promise((resolve) =>
+				requestAnimationFrame(() => requestAnimationFrame(resolve))
+			);
+			for (const { root, seek } of players) {
+				const frame = root.querySelector("iframe");
+				if (!frame) {
+					throw new Error("Missing replay frame");
+				}
+				for (const at of offsets) {
+					seek(at);
+					const doc = frame.contentDocument;
+					const updates = scrub ? 0 : Math.floor(at / 50);
+					if (
+						doc?.querySelectorAll("article").length !== 1000 ||
+						doc.querySelectorAll('[aria-disabled="true"]').length !==
+							updates * 9 ||
+						doc.querySelector("strong")?.textContent !==
+							(updates ? "$10" : "$20")
+					) {
+						throw new Error(`Incorrect catalog after seeking to ${at} ms`);
+					}
+					if (scrub) {
+						const row = at / 50;
+						const button = doc.querySelectorAll("button")[row];
+						const mouse = root.querySelector<HTMLElement>(".replayer-mouse");
+						const point = frame.nextElementSibling?.getBoundingClientRect();
+						const rect = frame.getBoundingClientRect();
+						const x = mouse
+							? Number.parseFloat(mouse.style.left)
+							: point && point.x + point.width / 2 - rect.x;
+						const y = mouse
+							? Number.parseFloat(mouse.style.top)
+							: point && point.y + point.height / 2 - rect.y;
+						if (
+							x !== 225 + (row % 15) ||
+							y !== 16 ||
+							doc.defaultView?.scrollY !== 32 * row ||
+							!button ||
+							doc.elementFromPoint(x, y) !== button ||
+							getComputedStyle(button).backgroundColor !== "rgb(255, 127, 80)"
+						) {
+							throw new Error(
+								`Incorrect pointer, scroll or hover after seeking to ${at} ms`
+							);
+						}
+					}
+				}
+			}
+			for (let round = -2; round < 15; round++) {
+				for (const { root, seek, samples } of players.reverse()) {
+					const doc = root.querySelector("iframe")?.contentDocument;
+					if (!doc) {
+						throw new Error("Missing replay document");
+					}
+					const start = performance.now();
+					for (const at of offsets) {
+						seek(at);
+						if (scrub) {
+							doc.body.getBoundingClientRect();
+						}
+					}
+					const elapsed = performance.now() - start;
+					if (round >= 0) {
+						samples.push(elapsed);
+					}
+				}
+			}
+			return times;
+		} finally {
+			rrweb.destroy();
+			recount.destroy();
+		}
+	}, args);
+	console.log(
+		scrub
+			? "8 seeks through cursor and scroll samples · ms including layout"
+			: "8 seeks on the same rrweb catalog recording · synchronous ms"
+	);
+	compareTimes(times);
+}
 
 async function mutationBench(page: Page, directory: string) {
 	const fixtures = new Bun.Glob("benchmark-dom-mutation*.html");
@@ -287,9 +715,7 @@ async function mutationBench(page: Page, directory: string) {
 			for (const name of round % 2 ? order : order.toReversed()) {
 				await page.goto("about:blank");
 				await page.setContent(html);
-				await page.addScriptTag({
-					content: `${scripts[name]}\nwindow.${name} = window.entry;`,
-				});
+				await loadScript(page, name);
 				const time = await page.evaluate(
 					async ({ name, incremental, mutation }) => {
 						const events: ReplayEvent[] = [];
@@ -392,7 +818,7 @@ console.table({
 	),
 });
 console.table(
-	(["dom", "headless", "timeline"] as const).map((entry) => {
+	(["dom", "headless", "timeline", "actions"] as const).map((entry) => {
 		const js = scripts[entry];
 		return { entry, minified: Buffer.byteLength(js), gzip: gzipBytes(js) };
 	})
@@ -429,21 +855,17 @@ try {
 		await page.evaluate(() => crossOriginIsolated),
 		"High-resolution timing requires an isolated page"
 	);
-	for (const name of ["recount", "rrweb"] as const) {
-		await page.addScriptTag({
-			content: `${scripts[name]}\nwindow.${name} = window.entry;`,
-		});
-	}
+	await loadScript(page, "recount");
+	await loadScript(page, "rrweb");
 	console.log(
 		"100 batches · 900 prices, 900 stock flags and 100 product replacements · ms"
 	);
+	let catalog = "";
 	for (const layout of ["end", "each"] as const) {
-		const { times, bytes } = await updates(page, layout);
+		const { times, recordings } = await updates(page, layout);
 		if (layout === "end") {
-			console.log(
-				"Raw captured JSON · first session including the snapshot · bytes"
-			);
-			console.table({ catalog: compare(bytes.rrweb, bytes.recount) });
+			catalog = recordings.rrweb;
+			compression(recordings.rrweb, recordings.recount);
 		}
 		console.log(
 			layout === "end"
@@ -458,19 +880,28 @@ try {
 		);
 	}
 	for (const rows of [100, 1000, 5000]) {
-		const { recount, rrweb } = await startup(page, rows);
-		const base = percentiles(rrweb);
-		const current = percentiles(recount);
 		console.log(`Startup in ms · ${rows} rows · baseline is rrweb`);
-		console.table({
-			median: compare(base.median, current.median),
-			p95: compare(base.p95, current.p95),
-		});
+		compareTimes(await startup(page, rows));
+		if (rows === 1000) {
+			console.log(
+				"Retained JS heap per full snapshot · 1,000 products · bytes"
+			);
+			console.table({
+				snapshot: compare(
+					await snapshotHeap(page, "rrweb"),
+					await snapshotHeap(page, "recount")
+				),
+			});
+		}
 	}
+	await maskedPrices(page, "data");
 	const directory = process.argv[2];
 	if (directory) {
 		await mutationBench(page, directory);
 	}
+	await playback(page, catalog, false);
+	await playback(page, catalog, true);
+	await maskedPrices(page, "textContent");
 } finally {
 	await browser.close();
 }

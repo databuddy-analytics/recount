@@ -1,6 +1,16 @@
-import { observeSetter } from "./observers";
+import type { Movement } from "./actions";
+import type { ActionTarget } from "./timeline";
 import {
-	EVENT_INCREMENTAL_SNAPSHOT,
+	incrementalEvent,
+	isElement,
+	isField,
+	isNode,
+	isTag,
+	observeSetter,
+	onAbort,
+	scrollPosition,
+} from "./observers";
+import {
 	MEDIA_PAUSE,
 	MEDIA_PLAY,
 	MEDIA_RATE_CHANGE,
@@ -52,7 +62,7 @@ function sampleChanges(
 		previous = performance.now();
 		read();
 	};
-	signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+	onAbort(signal, () => clearTimeout(timer));
 	return {
 		schedule() {
 			if (timer !== undefined) {
@@ -92,125 +102,177 @@ const media = {
 	ratechange: MEDIA_RATE_CHANGE,
 } as const;
 
-type Motion = Extract<IncrementalData, { positions: unknown }>;
 interface PointerSample {
 	target: Node;
+	control?: ActionTarget;
 	id: number;
-	source: Motion["source"];
+	source: Movement["source"];
 	x: number;
 	y: number;
 	trusted: boolean;
 	at: number;
 }
 
+type Affected = (node: Node) => boolean;
+export type NodeLookup = (
+	node: Node,
+	mode?: "flush" | "queued" | "commit"
+) => number | undefined;
+
 interface Capture {
 	view: Window & typeof globalThis;
 	options: AddEventListenerOptions & { signal: AbortSignal };
-	idFor: (node: Node) => number | undefined;
-	send: (data: IncrementalData, target?: Node, trusted?: boolean) => void;
+	idFor: NodeLookup;
+	controlFor?: (node: Node) => ActionTarget | undefined;
+	send: (
+		data: IncrementalData,
+		control?: ActionTarget,
+		trusted?: boolean
+	) => void;
 	motion?: ReturnType<typeof batchMotion>;
 }
 
-function flushOnHide(
-	view: Window,
-	options: AddEventListenerOptions,
-	flush: () => void
+function observeInputs(
+	{ view, options, idFor, send }: Capture,
+	onChange: boolean
 ) {
-	view.addEventListener("pagehide", flush, options);
+	const { signal } = options;
+	const lastInput = new WeakMap<Element, InputData>();
+	let pending: { field: Element; data: InputData } | undefined;
+	let typing: Event | undefined;
+	let fallback: number | undefined;
+
+	function publish(field: Element, data: InputData) {
+		const last = lastInput.get(field);
+		if (
+			last?.id === data.id &&
+			last.text === data.text &&
+			last.isChecked === data.isChecked &&
+			last.userTriggered === data.userTriggered &&
+			!(data.isChecked && isTag(field, "input") && field.type === "radio")
+		) {
+			return;
+		}
+		lastInput.set(field, data);
+		send(data);
+	}
+	function commit() {
+		const edit = pending;
+		pending = undefined;
+		if (
+			edit &&
+			!edit.field.classList.contains("rr-ignore") &&
+			idFor(edit.field, "commit") === edit.data.id
+		) {
+			publish(edit.field, edit.data);
+		}
+	}
+	function finishInput() {
+		clearTimeout(fallback);
+		typing = undefined;
+		if (!onChange) {
+			commit();
+		}
+	}
+	function input(target: object, userTriggered = false, event?: Event) {
+		const field = isTag(target, "option") ? target.closest("select") : target;
+		if (!isField(field)) {
+			return;
+		}
+		if (event) {
+			pending = undefined;
+		} else if (pending?.field === field) {
+			if (userTriggered) {
+				return commit();
+			}
+			if (typing?.eventPhase) {
+				if (
+					!field.classList.contains("rr-ignore") &&
+					idFor(field, "queued") === pending.data.id
+				) {
+					pending.data.text = maskInput(field.value);
+					pending.data.isChecked = isTag(field, "input") && field.checked;
+				}
+				return;
+			}
+			commit();
+		}
+		if (field.classList.contains("rr-ignore")) {
+			return;
+		}
+		const id = idFor(field, "flush");
+		if (id === undefined || id < 0) {
+			return;
+		}
+		const data: InputData = {
+			source: SOURCE_INPUT,
+			id,
+			text: isTag(field, "select") ? "" : maskInput(field.value),
+			isChecked: isTag(field, "input") && field.checked,
+			userTriggered,
+		};
+		if (event && !signal.aborted) {
+			typing = event;
+			pending = { field, data };
+			fallback = window.setTimeout(finishInput, 0);
+		} else {
+			publish(field, data);
+		}
+	}
+	onAbort(signal, () => clearTimeout(fallback));
+	if (onChange) {
+		view.addEventListener(
+			"blur",
+			(event) => {
+				if (pending && event.composedPath()[0] === pending.field) {
+					commit();
+				}
+			},
+			options
+		);
+	}
 	view.addEventListener(
-		"visibilitychange",
-		() => {
-			if (view.document.visibilityState === "hidden") {
-				flush();
+		"focus",
+		(event) => {
+			const field = event.composedPath()[0];
+			if (isField(field)) {
+				lastInput.delete(field);
 			}
 		},
 		options
 	);
-}
-
-function observeInputs(
-	root: Document | ShadowRoot,
-	{ view, options, idFor, send }: Capture,
-	onChange: boolean
-) {
-	const lastInput = new WeakMap<Element, InputData>();
-	let pending: HTMLInputElement | HTMLTextAreaElement | undefined;
-	const input = (target: object, userTriggered = false) => {
-		const field =
-			target instanceof view.HTMLOptionElement
-				? target.closest("select")
-				: target;
-		if (field === pending) {
-			pending = undefined;
-		}
-		if (
-			!(
-				field instanceof view.HTMLInputElement ||
-				field instanceof view.HTMLTextAreaElement ||
-				field instanceof view.HTMLSelectElement
-			) ||
-			field.classList.contains("rr-ignore")
-		) {
-			return;
-		}
-		const id = idFor(field);
-		if (id === undefined || id < 0) {
-			return;
-		}
-		const text =
-			field instanceof view.HTMLSelectElement ? "" : maskInput(field.value);
-		const isChecked = field instanceof view.HTMLInputElement && field.checked;
-		const last = lastInput.get(field);
-		if (
-			last?.id === id &&
-			last.text === text &&
-			last.isChecked === isChecked &&
-			!(isChecked && field.type === "radio") &&
-			last.userTriggered === userTriggered
-		) {
-			return;
-		}
-		const data = {
-			source: SOURCE_INPUT,
-			id,
-			text,
-			isChecked,
-			userTriggered,
-		} as const;
-		lastInput.set(field, data);
-		send(data);
-	};
-	function commit() {
-		if (pending) {
-			input(pending, true);
-		}
-	}
-	if (onChange) {
-		flushOnHide(view, options, commit);
-	}
-	root.addEventListener(
+	view.addEventListener(
 		"input",
 		(event) => {
 			const field = event.composedPath()[0];
 			if (
 				event.isTrusted &&
-				(field instanceof view.HTMLTextAreaElement ||
-					(field instanceof view.HTMLInputElement && field.type !== "radio")) &&
-				field.getRootNode() === root
+				(isTag(field, "textarea") ||
+					(isTag(field, "input") && field.type !== "radio"))
 			) {
-				if (onChange) {
-					pending = idFor(field) === undefined ? undefined : field;
-				} else {
-					input(field, true);
+				finishInput();
+				if (pending && pending.field !== field) {
+					commit();
 				}
+				input(field, true, event);
 			}
 		},
 		options
 	);
+	view.addEventListener(
+		"input",
+		(event) => {
+			if (typing === event) {
+				finishInput();
+			}
+		},
+		{ signal }
+	);
+
 	const resets = new Map<Event, HTMLFormElement>();
 	function flushResets() {
 		for (const [event, form] of resets) {
-			if (!event.defaultPrevented && !options.signal.aborted) {
+			if (!event.defaultPrevented && !signal.aborted) {
 				const fields = Reflect.get(
 					view.HTMLFormElement.prototype,
 					"elements",
@@ -223,37 +285,41 @@ function observeInputs(
 		}
 		resets.clear();
 	}
-	root.addEventListener(
-		"reset",
-		(event) => {
-			if (event.target instanceof view.HTMLFormElement) {
-				if (!resets.size) {
-					queueMicrotask(flushResets);
+	function watch(root: Document | ShadowRoot, local: AbortSignal) {
+		const listen = { ...options, signal: local };
+		root.addEventListener(
+			"reset",
+			(event) => {
+				if (isTag(event.target, "form")) {
+					if (!resets.size) {
+						queueMicrotask(flushResets);
+					}
+					resets.set(event, event.target);
 				}
-				resets.set(event, event.target);
-			}
-		},
-		options
-	);
-	root.addEventListener(
-		"change",
-		(event) => {
-			const field = event.composedPath()[0];
-			if (field instanceof view.Element && field.getRootNode() === root) {
-				input(field, event.isTrusted);
-			}
-		},
-		options
-	);
-
+			},
+			listen
+		);
+		const source = root === view.document ? view : root;
+		source.addEventListener(
+			"change",
+			(event) => {
+				const field = event.composedPath()[0];
+				if (isNode(field) && field.getRootNode() === root) {
+					input(field, event.isTrusted);
+				}
+			},
+			listen
+		);
+	}
 	function drain() {
 		flushResets();
 		commit();
 	}
-	if (root !== view.document) {
-		return drain;
+	function commitMoved(affected: Affected) {
+		if (pending && affected(pending.field)) {
+			commit();
+		}
 	}
-	const { signal } = options;
 	observeSetter(view.HTMLInputElement.prototype, "value", input, signal);
 	observeSetter(view.HTMLInputElement.prototype, "checked", input, signal);
 	observeSetter(view.HTMLTextAreaElement.prototype, "value", input, signal);
@@ -265,16 +331,16 @@ function observeInputs(
 		signal
 	);
 	observeSetter(view.HTMLOptionElement.prototype, "selected", input, signal);
-	return drain;
+	return { watch, drain, commitMoved };
 }
 
 function sampleMotion(
 	signal: AbortSignal,
 	consume: (sample: PointerSample) => void,
-	flushBatch?: () => void
+	batch?: { samples: PointerSample[]; flush: () => void }
 ) {
 	let pending: PointerSample | undefined;
-	let previousSource: Motion["source"] | undefined;
+	let previousSource: Movement["source"] | undefined;
 	const movement = sampleChanges(pointerInterval, signal, () => {
 		const sample = pending;
 		pending = undefined;
@@ -282,13 +348,20 @@ function sampleMotion(
 			consume(sample);
 		}
 	});
-	function flush() {
+	function flush(affected?: Affected) {
+		if (
+			affected &&
+			!(pending && affected(pending.target)) &&
+			!batch?.samples.some((sample) => affected(sample.target))
+		) {
+			return;
+		}
 		movement.flush();
-		flushBatch?.();
+		batch?.flush();
 	}
 	return {
 		add(sample: PointerSample) {
-			if (flushBatch && sample.source !== previousSource) {
+			if (batch && sample.source !== previousSource) {
 				flush();
 				previousSource = sample.source;
 			}
@@ -301,20 +374,20 @@ function sampleMotion(
 
 function batchMotion(
 	signal: AbortSignal,
-	idFor: Capture["idFor"],
-	send: (data: Motion, timestamp: number) => void
+	idFor: NodeLookup,
+	send: (data: Movement, timestamp: number) => void
 ) {
-	let samples: PointerSample[] = [];
+	const samples: PointerSample[] = [];
 	const batch = sampleChanges(500, signal, () => {
 		const timestamp = Date.now();
-		const positions: Motion["positions"] = [];
+		const positions: Movement["positions"] = [];
 		const first = samples[0];
 		for (const { x, y, id, target, at } of samples) {
-			if (!target.isConnected || idFor(target) === id) {
+			if (idFor(target, "queued") === id) {
 				positions.push({ id, x, y, timeOffset: at - timestamp });
 			}
 		}
-		samples = [];
+		samples.length = 0;
 		if (first && positions.length) {
 			send({ source: first.source, positions }, timestamp);
 		}
@@ -322,39 +395,50 @@ function batchMotion(
 	return sampleMotion(
 		signal,
 		(sample) => {
-			if (idFor(sample.target) === sample.id) {
-				samples.push(sample);
-				batch.schedule();
-			}
+			samples.push(sample);
+			batch.schedule();
 		},
-		batch.flush
+		{ samples, flush: batch.flush }
+	);
+}
+
+function hasCoordinates(
+	event: Event
+): event is Event & Pick<MouseEvent, "clientX" | "clientY"> {
+	return (
+		!("pointerId" in event && event.pointerId === -1) &&
+		"clientX" in event &&
+		"clientY" in event &&
+		Number.isFinite(event.clientX) &&
+		Number.isFinite(event.clientY)
 	);
 }
 
 function observePointer(
-	{ view, options, idFor, send, motion }: Capture,
+	{ view, options, idFor, send, motion, controlFor }: Capture,
 	recordMovement: boolean
 ) {
 	const doc = view.document;
 	const targetNode = (event: Event) => {
 		const target = event.composedPath()[0];
-		if (target instanceof view.HTMLOptionElement) {
+		if (isTag(target, "option")) {
 			return target.closest("select");
 		}
-		return target instanceof view.Node ? target : null;
+		return isNode(target) ? target : null;
 	};
+	function sendPoint({ x, y, id, source, control, trusted }: PointerSample) {
+		send(
+			{ source, positions: [{ id, x, y, timeOffset: 0 }] },
+			control,
+			trusted
+		);
+	}
 	const movement =
 		motion ??
 		sampleMotion(options.signal, (sample) => {
-			if (idFor(sample.target) !== sample.id) {
-				return;
+			if (idFor(sample.target, "queued") === sample.id) {
+				sendPoint(sample);
 			}
-			const { x, y, id, source } = sample;
-			send(
-				{ source, positions: [{ id, x, y, timeOffset: 0 }] },
-				sample.target,
-				sample.trusted
-			);
 		});
 	for (const [name, action] of Object.entries(interactions)) {
 		doc.addEventListener(
@@ -362,7 +446,7 @@ function observePointer(
 			(event) => {
 				movement.flush();
 				const target = targetNode(event);
-				const id = target ? idFor(target) : undefined;
+				const id = target ? idFor(target, "flush") : undefined;
 				if (
 					!target ||
 					id === undefined ||
@@ -370,9 +454,9 @@ function observePointer(
 				) {
 					return;
 				}
-				const point = event instanceof view.MouseEvent ? event : undefined;
+				const point = hasCoordinates(event) ? event : undefined;
 				const pointer =
-					event instanceof view.PointerEvent ? event.pointerType : undefined;
+					point && "pointerType" in point ? point.pointerType : undefined;
 				let type: MouseInteractions = action;
 				if (pointer === "touch") {
 					if (action === MOUSE_DOWN) {
@@ -395,7 +479,7 @@ function observePointer(
 									? POINTER_TOUCH
 									: undefined,
 					},
-					target,
+					controlFor?.(target),
 					event.isTrusted
 				);
 			},
@@ -407,32 +491,35 @@ function observePointer(
 		if (!target) {
 			return;
 		}
-		const id = idFor(target);
+		const id = idFor(target, "flush");
 		if (id === undefined || id < 0) {
 			return;
 		}
 		const source =
-			event instanceof view.PointerEvent
-				? event.pointerType === "touch"
+			event.type === "drag"
+				? SOURCE_DRAG
+				: "pointerType" in event && event.pointerType === "touch"
 					? SOURCE_TOUCH_MOVE
-					: SOURCE_MOUSE_MOVE
-				: SOURCE_DRAG;
-		movement.add({
+					: SOURCE_MOUSE_MOVE;
+		const sample: PointerSample = {
 			target,
+			control: controlFor?.(target),
 			id,
 			source,
 			x: event.clientX,
 			y: event.clientY,
 			trusted: event.isTrusted,
 			at: Date.now(),
-		});
+		};
+		if (options.signal.aborted) {
+			sendPoint(sample);
+		} else {
+			movement.add(sample);
+		}
 	};
 	if (recordMovement) {
 		doc.addEventListener("pointermove", move, options);
 		doc.addEventListener("drag", move, options);
-	}
-	if (motion) {
-		flushOnHide(view, options, motion.flush);
 	}
 	return movement.flush;
 }
@@ -471,7 +558,7 @@ function observeSelection({ view, options, idFor, send }: Capture) {
 
 export function observeInteractions(
 	root: Document | ShadowRoot,
-	idFor: (node: Node) => number | undefined,
+	idFor: NodeLookup,
 	emit: (event: ReplayEvent) => void,
 	signal: AbortSignal,
 	config: RecordOptions
@@ -482,22 +569,13 @@ export function observeInteractions(
 		return;
 	}
 	const options = { capture: true, passive: true, signal };
-	const send = (data: IncrementalData, timestamp = Date.now()) => {
-		if (!signal.aborted) {
-			emit({
-				type: EVENT_INCREMENTAL_SNAPSHOT,
-				data,
-				timestamp,
-			});
-		}
-	};
+	const send = (data: IncrementalData, timestamp?: number) =>
+		emit(incrementalEvent(data, timestamp));
 
 	const capture: Capture = {
 		view,
 		options,
-		idFor: config.active
-			? (target) => (config.active?.() ? idFor(target) : undefined)
-			: idFor,
+		idFor,
 		send(data) {
 			capture.motion?.flush();
 			send(data);
@@ -506,11 +584,14 @@ export function observeInteractions(
 	if (root === doc && config.recordPointer !== false) {
 		capture.motion = batchMotion(signal, capture.idFor, send);
 	}
-	const drains =
-		config.recordInputs === false
-			? []
-			: [observeInputs(root, capture, config.recordInputs === "change")];
-	return observeActivity(root, capture, config, drains);
+	const inputs =
+		root !== doc || config.recordInputs === false
+			? undefined
+			: observeInputs(capture, config.recordInputs === "change");
+	return {
+		...observeActivity(root, capture, config, inputs ? [inputs.drain] : []),
+		inputs,
+	};
 }
 
 export function observeActivity(
@@ -522,54 +603,76 @@ export function observeActivity(
 	> & { recordMovement?: boolean },
 	drains: (() => void)[] = []
 ) {
-	const { view, options, idFor, send } = capture;
+	const { view, options, idFor, controlFor, send } = capture;
 	const { signal } = options;
 	const doc = view.document;
+	const flushPointer =
+		root === doc && config.recordPointer !== false
+			? observePointer(capture, config.recordMovement !== false)
+			: undefined;
+	let flushScroll: ((affected?: Affected) => void) | undefined;
+	function flushMotion(affected?: Affected) {
+		flushPointer?.(affected);
+		flushScroll?.(affected);
+	}
 	function drain() {
+		flushMotion();
 		for (const flush of drains) {
 			flush();
 		}
 	}
 	if (config.recordScroll !== false) {
-		const pending = new Set<Node>();
+		const pending = new Map<
+			Node,
+			{ id: number; x: number; y: number; control?: ActionTarget }
+		>();
 		const scroll = sampleChanges(scrollInterval, signal, () => {
-			for (const target of pending) {
-				const id = idFor(target);
-				if (id === undefined || id < 0) {
+			flushPointer?.();
+			const targets = [...pending.keys()];
+			for (const target of targets) {
+				const sample = pending.get(target);
+				if (!sample) {
 					continue;
 				}
-				if (target === doc) {
-					send(
-						{
-							source: SOURCE_SCROLL,
-							id,
-							x: view.scrollX,
-							y: view.scrollY,
-						},
-						target
-					);
-				} else if (target instanceof view.Element) {
-					send(
-						{
-							source: SOURCE_SCROLL,
-							id,
-							x: target.scrollLeft,
-							y: target.scrollTop,
-						},
-						target
-					);
+				pending.delete(target);
+				const { id, x, y, control } = sample;
+				if (idFor(target, "queued") === id) {
+					send({ source: SOURCE_SCROLL, id, x, y }, control);
 				}
 			}
-			pending.clear();
 		});
-		drains.push(scroll.flush);
+		flushScroll = (affected) => {
+			if (!affected) {
+				return scroll.flush();
+			}
+			for (const target of pending.keys()) {
+				if (affected(target)) {
+					return scroll.flush();
+				}
+			}
+		};
 		root.addEventListener(
 			"scroll",
 			(event) => {
-				if (event.target instanceof view.Node) {
-					pending.add(event.target);
-					scroll.schedule();
+				const target = event.target;
+				if (!isNode(target)) {
+					return;
 				}
+				const id = idFor(target, "flush");
+				if (id === undefined || id < 0) {
+					return;
+				}
+				const offset =
+					target === doc
+						? { x: view.scrollX, y: view.scrollY }
+						: isElement(target)
+							? scrollPosition(target)
+							: undefined;
+				if (!offset) {
+					return;
+				}
+				pending.set(target, { id, ...offset, control: controlFor?.(target) });
+				scroll.schedule();
 			},
 			options
 		);
@@ -580,10 +683,10 @@ export function observeActivity(
 				name,
 				(event) => {
 					const target = event.target;
-					if (!(target instanceof view.HTMLMediaElement)) {
+					if (!isTag(target, "video") && !isTag(target, "audio")) {
 						return;
 					}
-					const id = idFor(target);
+					const id = idFor(target, "flush");
 					if (id !== undefined && id >= 0) {
 						const { currentTime, volume, muted, loop, playbackRate } = target;
 						send(
@@ -597,7 +700,7 @@ export function observeActivity(
 								loop,
 								playbackRate,
 							},
-							target
+							controlFor?.(target)
 						);
 					}
 				},
@@ -606,12 +709,9 @@ export function observeActivity(
 		}
 	}
 	if (root !== doc) {
-		return drain;
+		return { drain, flushMotion };
 	}
 
-	if (config.recordPointer !== false) {
-		drains.push(observePointer(capture, config.recordMovement !== false));
-	}
 	if (config.recordSelection !== false) {
 		observeSelection(capture);
 	}
@@ -626,5 +726,5 @@ export function observeActivity(
 		drains.push(resize.flush);
 		view.addEventListener("resize", resize.schedule, options);
 	}
-	return drain;
+	return { drain, flushMotion };
 }

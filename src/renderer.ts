@@ -1,3 +1,4 @@
+import { applyAdditions } from "./actions";
 import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
@@ -34,10 +35,18 @@ import type {
 	ReplayEvent,
 	IncrementalData,
 	MutationData,
+	Point,
 	SerializedNode,
 	StyleChange,
 	Viewport,
 } from "./events";
+import {
+	inlineStyle,
+	isElement,
+	nodeProperty,
+	scrollPosition,
+} from "./observers";
+import { ignoredAttribute } from "./privacy";
 
 export interface RenderOptions {
 	onResize?: (size: Viewport) => void;
@@ -59,7 +68,7 @@ export function createReplayRenderer(
 	frame.style.cssText = "display:block;pointer-events:none;border:0";
 	const cursor = stage.ownerDocument.createElement("div");
 	cursor.style.cssText =
-		"position:absolute;left:0;top:0;pointer-events:none;width:18px;height:18px;background:#4950f658;border:2px solid white;box-shadow:0 0 2px #0008;border-radius:50%";
+		"position:absolute;left:0;top:0;pointer-events:none;width:18px;height:18px;background:radial-gradient(#151830 2px,white 2.5px 3px,transparent 3.5px);border:1px solid white;outline:1px solid #252853a6;border-radius:50%";
 	cursor.hidden = true;
 	stage.append(frame, cursor);
 	const doc = frame.contentDocument;
@@ -68,14 +77,16 @@ export function createReplayRenderer(
 		throw new Error("This browser cannot open a scriptless replay frame.");
 	}
 	const secured = new WeakSet<Document>();
+	const elementMethods = window.Element.prototype;
 	secureDocument(doc);
 	type RecordedNode = Document | ChildNode;
 	const nodes = new Map<number, RecordedNode>();
 	const ids = new WeakMap<Node, number>();
 	const sheets = new Map<number, CSSStyleSheet>();
-	const pauseSheets = new Map<Document, CSSStyleSheet>();
+	const playbackSheets = new Map<Document, CSSStyleSheet>();
 	let paused = true;
 	const scrolls = new Map<Element | Document, ScrollToOptions>();
+	const pendingScrolls = new Set<Element | Document>();
 	const hovered: Element[] = [];
 	const changedStyles = new Set<Element>();
 	const inlineSheets = new Set<Element>();
@@ -86,9 +97,9 @@ export function createReplayRenderer(
 	}
 	const playing = new Map<number, PlayingMedia>();
 	let timestamp = 0;
-	let pointer:
-		| { id: number; x: number; y: number; click?: boolean }
-		| undefined;
+	let ripple: Animation | undefined;
+	let pointer: (Point & { id?: number; click?: boolean }) | undefined;
+	let framePoint: (Point & { id: number }) | undefined;
 	let selection: Selection | null = null;
 
 	function resize({ width, height }: Viewport) {
@@ -111,10 +122,6 @@ export function createReplayRenderer(
 		return node?.nodeType === Node.DOCUMENT_NODE;
 	}
 
-	function isElement(node: Node | undefined): node is Element {
-		return node?.nodeType === Node.ELEMENT_NODE;
-	}
-
 	function isContainer(node: Node | undefined) {
 		return isElement(node) || isDocument(node);
 	}
@@ -124,13 +131,22 @@ export function createReplayRenderer(
 		return isElement(node) ? node : undefined;
 	}
 
+	function playbackStyles() {
+		let rules = "*{overflow-anchor:none!important}";
+		if (paused) {
+			rules +=
+				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
+		}
+		return "CSSLayerBlockRule" in window ? `@layer{${rules}}` : rules;
+	}
+
 	function setPaused(value: boolean) {
 		if (paused === value) {
 			return;
 		}
 		paused = value;
-		for (const sheet of pauseSheets.values()) {
-			sheet.disabled = !paused;
+		for (const sheet of playbackSheets.values()) {
+			sheet.replaceSync(playbackStyles());
 		}
 	}
 
@@ -143,16 +159,11 @@ export function createReplayRenderer(
 		if (!win || !("adoptedStyleSheets" in root)) {
 			return;
 		}
-		let sheet = pauseSheets.get(owner);
+		let sheet = playbackSheets.get(owner);
 		if (!sheet) {
 			sheet = new win.CSSStyleSheet();
-			const pause =
-				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
-			sheet.replaceSync(
-				"CSSLayerBlockRule" in win ? `@layer{${pause}}` : pause
-			);
-			sheet.disabled = !paused;
-			pauseSheets.set(owner, sheet);
+			sheet.replaceSync(playbackStyles());
+			playbackSheets.set(owner, sheet);
 		}
 		root.adoptedStyleSheets = [...styles, sheet];
 	}
@@ -212,7 +223,7 @@ export function createReplayRenderer(
 			typeof rule.selectorText === "string" &&
 			rule.selectorText.includes(":hover")
 		) {
-			rule.selectorText = rule.selectorText.replaceAll(
+			rule.selectorText = rule.selectorText.replace(
 				/\\.|"(?:\\.|[^"\\])*"|:hover\b/g,
 				(part) => (part === ":hover" ? "[data-rr-hover]" : part)
 			);
@@ -241,20 +252,22 @@ export function createReplayRenderer(
 			return;
 		}
 		for (const el of hovered) {
-			el.removeAttribute("data-rr-hover");
+			elementMethods.removeAttribute.call(el, "data-rr-hover");
 		}
 		hovered.length = 0;
 		while (target && target !== frame) {
-			target.setAttribute("data-rr-hover", "");
+			elementMethods.setAttribute.call(target, "data-rr-hover", "");
 			hovered.push(target);
 			target =
-				target.assignedSlot ?? target.parentElement ?? hoverParent(target);
+				Reflect.get(elementMethods, "assignedSlot", target) ??
+				nodeProperty(target, "parentElement") ??
+				hoverParent(target);
 		}
 	}
 
 	function hoverParent(element: Element): Element | undefined {
-		const root = element.getRootNode();
-		const win = element.ownerDocument.defaultView;
+		const root = Node.prototype.getRootNode.call(element);
+		const win = nodeProperty(element, "ownerDocument")?.defaultView;
 		return win && root instanceof win.ShadowRoot
 			? root.host
 			: (win?.frameElement ?? undefined);
@@ -268,11 +281,17 @@ export function createReplayRenderer(
 	}
 
 	function unregisterTree(node: Node) {
+		if (isContainer(node)) {
+			scrolls.delete(node);
+		}
 		if (isDocument(node)) {
-			pauseSheets.delete(node);
+			playbackSheets.delete(node);
 		}
 		const id = ids.get(node);
 		if (id !== undefined && nodes.get(id) === node) {
+			if (framePoint?.id === id) {
+				framePoint = undefined;
+			}
 			nodes.delete(id);
 			playing.delete(id);
 		}
@@ -281,11 +300,16 @@ export function createReplayRenderer(
 			if (child) {
 				unregisterTree(child);
 			}
-			if (node.shadowRoot) {
-				unregisterTree(node.shadowRoot);
+			const shadow = Reflect.get(elementMethods, "shadowRoot", node);
+			if (shadow) {
+				unregisterTree(shadow);
 			}
 		}
-		for (let child = node.firstChild; child; child = child.nextSibling) {
+		for (
+			let child = nodeProperty(node, "firstChild");
+			child;
+			child = nodeProperty(child, "nextSibling")
+		) {
 			unregisterTree(child);
 		}
 	}
@@ -298,14 +322,10 @@ export function createReplayRenderer(
 		const key = name.toLowerCase();
 		if (
 			!/^[a-z_:][a-z0-9._:-]*$/.test(key) ||
-			key.startsWith("on") ||
+			ignoredAttribute(key) ||
 			key.startsWith("rr_") ||
-			key === "srcdoc" ||
-			key === "selected" ||
 			key === "sandbox" ||
 			key === "autofocus" ||
-			key === "srcset" ||
-			key === "ping" ||
 			key === "action" ||
 			key === "formaction" ||
 			key === "is"
@@ -327,11 +347,11 @@ export function createReplayRenderer(
 		}
 		if (key === "href" || key === "xlink:href") {
 			if (typeof value === "string" && value.startsWith("#")) {
-				el.setAttribute("href", value);
+				elementMethods.setAttribute.call(el, "href", value);
 			} else if (el.localName === "a" && value !== null) {
-				el.setAttribute("href", "#");
+				elementMethods.setAttribute.call(el, "href", "#");
 			} else {
-				el.removeAttribute("href");
+				elementMethods.removeAttribute.call(el, "href");
 			}
 			return;
 		}
@@ -343,19 +363,15 @@ export function createReplayRenderer(
 			return;
 		}
 		if (value === null) {
-			el.removeAttribute(name);
+			elementMethods.removeAttribute.call(el, name);
 		} else if (typeof value === "object") {
 			if (key !== "style") {
 				return;
 			}
-			const win = el.ownerDocument.defaultView;
-			if (
-				!win ||
-				!(el instanceof win.HTMLElement || el instanceof win.SVGElement)
-			) {
+			const style = inlineStyle(el);
+			if (!style) {
 				return;
 			}
-			const style = el.style;
 			for (const [property, entry] of Object.entries(value)) {
 				if (entry === false) {
 					style.removeProperty(property);
@@ -366,8 +382,36 @@ export function createReplayRenderer(
 				}
 			}
 		} else {
-			el.setAttribute(name, String(value));
+			elementMethods.setAttribute.call(el, name, String(value));
 		}
+	}
+
+	const numberFields = new WeakMap<
+		Element,
+		{ hint: string | null; edited?: string }
+	>();
+	function displayNumberMask(el: Element, edited?: string) {
+		let field = numberFields.get(el);
+		if (el.getAttribute("type")?.toLowerCase() !== "number") {
+			if (field) {
+				setAttribute(el, "placeholder", field.hint);
+				numberFields.delete(el);
+			}
+			return;
+		}
+		if (!field) {
+			field = { hint: el.getAttribute("placeholder") };
+			numberFields.set(el, field);
+		}
+		if (edited !== undefined) {
+			field.edited = edited;
+		}
+		const value = field.edited ?? el.getAttribute("value");
+		setAttribute(
+			el,
+			"placeholder",
+			value && /^\*+$/.test(value) ? value : field.hint
+		);
 	}
 
 	function setAttributes(
@@ -383,6 +427,16 @@ export function createReplayRenderer(
 				continue;
 			}
 			setAttribute(el, name, value);
+		}
+		if (
+			el.localName === "input" &&
+			("value" in attrs || "type" in attrs || "placeholder" in attrs)
+		) {
+			const state = numberFields.get(el);
+			if (state && "placeholder" in attrs) {
+				state.hint = el.getAttribute("placeholder");
+			}
+			displayNumberMask(el);
 		}
 		if (field) {
 			el.setAttribute("autocomplete", "off");
@@ -452,7 +506,9 @@ export function createReplayRenderer(
 		}
 		const host = isElement(parent) ? parent : undefined;
 		const target = data.isShadow && host ? ensureShadowRoot(host) : parent;
-		const doc = isDocument(parent) ? parent : parent.ownerDocument;
+		const doc = isDocument(parent)
+			? parent
+			: Reflect.get(elementMethods, "ownerDocument", parent);
 		switch (data.type) {
 			case NODE_DOCUMENT: {
 				const root = host ? childDocument(host) : doc;
@@ -501,7 +557,7 @@ export function createReplayRenderer(
 					changedStyles.add(el);
 				}
 				if (rr_scrollLeft || rr_scrollTop) {
-					scrolls.set(el, {
+					queueScroll(el, {
 						left: Number(rr_scrollLeft || 0),
 						top: Number(rr_scrollTop || 0),
 					});
@@ -596,11 +652,13 @@ export function createReplayRenderer(
 				: null;
 			if (previous) {
 				unregisterTree(previous);
-				previous.replaceWith(node);
-			} else if (next && !isDocument(next) && next.parentNode === target) {
-				next.before(node);
+				Node.prototype.replaceChild.call(target, node, previous);
 			} else {
-				target.append(node);
+				Node.prototype.insertBefore.call(
+					target,
+					node,
+					next && nodeProperty(next, "parentNode") === target ? next : null
+				);
 			}
 		}
 		nodes.set(data.id, node);
@@ -623,10 +681,13 @@ export function createReplayRenderer(
 		}
 	}
 
-	function childrenChanged(host: Element | null) {
-		if (host?.localName === "style") {
+	function childrenChanged(host: Node) {
+		if (!isElement(host)) {
+			return;
+		}
+		if (host.localName === "style") {
 			changedStyles.add(host);
-		} else if (host?.localName === "select" || host?.localName === "optgroup") {
+		} else if (host.localName === "select" || host.localName === "optgroup") {
 			const select = host.closest("select");
 			if (select) {
 				select.selectedIndex = -1;
@@ -634,62 +695,22 @@ export function createReplayRenderer(
 		}
 	}
 
-	function insertNodes(adds: MutationData["adds"]) {
-		const waiting = new Map<number, MutationData["adds"]>();
-		const ready: MutationData["adds"] = [];
-		function insert(add: MutationData["adds"][number], defer: boolean) {
-			const { parentId, previousId, nextId, node } = add;
-			const host = nodes.get(parentId);
-			const anchor = nextId ?? previousId;
-			const sibling = anchor ? nodes.get(anchor) : undefined;
-			const missing = host ? (sibling ? undefined : anchor) : parentId;
-			if (defer && missing && missing > 0) {
-				const group = waiting.get(missing) ?? [];
-				group.push(add);
-				waiting.set(missing, group);
-				return;
-			}
-			if (!host) {
-				return;
-			}
-			mount(host, node, nextId ? sibling : (sibling?.nextSibling ?? undefined));
-			if (isElement(host)) {
-				childrenChanged(host);
-			}
-			const dependents = waiting.get(node.id);
-			if (dependents) {
-				waiting.delete(node.id);
-				for (const dependent of dependents) {
-					ready.push(dependent);
-				}
-			}
-		}
-		for (const add of adds) {
-			insert(add, true);
-		}
-		for (const dependent of ready) {
-			insert(dependent, true);
-		}
-		if (!waiting.size) {
+	function insert({
+		parentId,
+		previousId,
+		nextId,
+		node,
+	}: MutationData["adds"][number]) {
+		const host = nodes.get(parentId);
+		if (!host) {
 			return;
 		}
-		const pending = new Set<number>();
-		for (const remaining of waiting.values()) {
-			for (const add of remaining) {
-				pending.add(add.node.id);
-			}
-		}
-		ready.length = 0;
-		for (const [id, group] of waiting) {
-			if (!pending.has(id)) {
-				for (const add of group) {
-					ready.push(add);
-				}
-			}
-		}
-		for (const dependent of ready) {
-			insert(dependent, false);
-		}
+		const anchor = nextId ?? previousId;
+		const sibling = anchor ? nodes.get(anchor) : undefined;
+		const next =
+			nextId || !sibling ? sibling : nodeProperty(sibling, "nextSibling");
+		mount(host, node, next ?? undefined);
+		childrenChanged(host);
 	}
 
 	function ruleTarget(sheet: CSSStyleSheet, path: number | number[] = 0) {
@@ -717,6 +738,11 @@ export function createReplayRenderer(
 		return !!rule && "style" in rule;
 	}
 
+	function queueScroll(target: Element | Document, options: ScrollToOptions) {
+		scrolls.set(target, { ...options, behavior: "instant" });
+		pendingScrolls.add(target);
+	}
+
 	function move(
 		scrolling: boolean,
 		point: { id: number; x: number; y: number }
@@ -727,7 +753,7 @@ export function createReplayRenderer(
 		}
 		const node = nodes.get(point.id);
 		if (isContainer(node)) {
-			scrolls.set(node, { top: point.y, left: point.x });
+			queueScroll(node, { top: point.y, left: point.x });
 		}
 	}
 
@@ -744,9 +770,7 @@ export function createReplayRenderer(
 		if (view) {
 			return { x: view.scrollX, y: view.scrollY };
 		}
-		return isElement(node)
-			? { x: node.scrollLeft, y: node.scrollTop }
-			: undefined;
+		return isElement(node) ? scrollPosition(node) : undefined;
 	}
 
 	function applyChange(change: IncrementalData) {
@@ -757,13 +781,15 @@ export function createReplayRenderer(
 					if (!node || isDocument(node)) {
 						continue;
 					}
-					const parent = node.parentElement;
+					const parent = nodeProperty(node, "parentNode");
 					unregisterTree(node);
-					node.remove();
-					childrenChanged(parent);
+					if (parent) {
+						Node.prototype.removeChild.call(parent, node);
+						childrenChanged(parent);
+					}
 				}
 				if (change.adds.length) {
-					insertNodes(change.adds);
+					applyAdditions(change.adds, nodes, insert);
 				}
 				for (const { id, attributes } of change.attributes) {
 					const el = getElement(id);
@@ -828,6 +854,9 @@ export function createReplayRenderer(
 					return;
 				}
 				if (el instanceof win.HTMLInputElement) {
+					if (el.type === "number") {
+						displayNumberMask(el, change.text);
+					}
 					if (el.type !== "file") {
 						el.value = change.text;
 					}
@@ -962,16 +991,19 @@ export function createReplayRenderer(
 		nodes.clear();
 		playing.clear();
 		sheets.clear();
-		pauseSheets.clear();
+		playbackSheets.clear();
 		scrolls.clear();
+		pendingScrolls.clear();
 		changedStyles.clear();
 		hovered.length = 0;
 		pointer = undefined;
+		framePoint = undefined;
 		selection = null;
 		cursor.hidden = true;
+		ripple?.cancel();
 	}
 
-	function apply(event: ReplayEvent) {
+	function apply(event: ReplayEvent, marker?: Point) {
 		timestamp = event.timestamp;
 		try {
 			if (event.type === EVENT_META) {
@@ -979,7 +1011,10 @@ export function createReplayRenderer(
 			} else if (event.type === EVENT_FULL_SNAPSHOT && frame.contentDocument) {
 				clearPageState();
 				mount(frame.contentDocument, event.data.node);
-				scrolls.set(frame.contentDocument, event.data.initialOffset);
+				if (marker) {
+					pointer = { x: marker.x, y: marker.y };
+				}
+				queueScroll(frame.contentDocument, event.data.initialOffset);
 			} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 				applyChange(event.data);
 			}
@@ -1004,17 +1039,38 @@ export function createReplayRenderer(
 			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
 		}
 		changedStyles.clear();
-		const pointerTarget = pointer && nodes.get(pointer.id);
+		if (pendingScrolls.size) {
+			pointer ??= framePoint;
+		}
+		const pointerTarget =
+			pointer?.id === undefined ? undefined : nodes.get(pointer.id);
+		const previousHover = hovered[0];
 		if (pointer) {
 			hover(isElement(pointerTarget) ? pointerTarget : undefined);
-		} else if (hovered.length && !hovered[0]?.isConnected) {
+		} else if (hovered[0] && !nodeProperty(hovered[0], "isConnected")) {
 			hover(undefined);
 		}
-		for (const [target, options] of scrolls) {
-			const scroller = isDocument(target) ? target.defaultView : target;
-			scroller?.scrollTo({ ...options, behavior: "instant" });
+		const targets =
+			previousHover === hovered[0] ? pendingScrolls : scrolls.keys();
+		for (const target of targets) {
+			const position = scrolls.get(target);
+			if (!position) {
+				continue;
+			}
+			if (!position.left && !position.top) {
+				scrolls.delete(target);
+			}
+			if (isDocument(target)) {
+				target.defaultView?.scrollTo(position);
+			} else if (
+				pendingScrolls.has(target) ||
+				target.scrollTop !== position.top ||
+				target.scrollLeft !== position.left
+			) {
+				Reflect.apply(elementMethods.scrollTo, target, [position]);
+			}
 		}
-		scrolls.clear();
+		pendingScrolls.clear();
 		if (
 			!pointer ||
 			!Number.isFinite(pointer.x) ||
@@ -1023,7 +1079,14 @@ export function createReplayRenderer(
 			return;
 		}
 		let { x, y } = pointer;
-		let parent = pointerTarget?.ownerDocument?.defaultView?.frameElement;
+		const owner = isDocument(pointerTarget)
+			? pointerTarget
+			: pointerTarget && nodeProperty(pointerTarget, "ownerDocument");
+		let parent = owner?.defaultView?.frameElement;
+		framePoint =
+			parent && parent !== frame && pointer.id !== undefined
+				? { id: pointer.id, x, y }
+				: undefined;
 		while (parent && parent !== frame) {
 			const win = parent.ownerDocument.defaultView;
 			if (!win || !(parent instanceof win.HTMLIFrameElement)) {
@@ -1043,7 +1106,8 @@ export function createReplayRenderer(
 		cursor.hidden = false;
 		cursor.style.transform = `translate3d(${x}px,${y}px,0) translate(-50%,-50%)`;
 		if (pointer.click && cursor.animate) {
-			cursor.animate(
+			ripple?.cancel();
+			ripple = cursor.animate(
 				[
 					{ boxShadow: "0 0 0 8px #4950f658" },
 					{ boxShadow: "0 0 0 0 transparent" },
@@ -1061,7 +1125,7 @@ export function createReplayRenderer(
 		apply,
 		getNode(id: number) {
 			const node = nodes.get(id);
-			return node?.isConnected ? node : undefined;
+			return node && nodeProperty(node, "isConnected") ? node : undefined;
 		},
 		move,
 		scrollOf,

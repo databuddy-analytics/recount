@@ -1,8 +1,4 @@
-import {
-	EVENT_INCREMENTAL_SNAPSHOT,
-	SOURCE_ADOPTED_STYLE_SHEET,
-	SOURCE_STYLE_SHEET_RULE,
-} from "./codes";
+import { SOURCE_ADOPTED_STYLE_SHEET, SOURCE_STYLE_SHEET_RULE } from "./codes";
 import {
 	CSS_IMPORT,
 	isImportRule,
@@ -11,12 +7,18 @@ import {
 	sheetText,
 } from "./capture";
 import type { IncrementalData, ReplayEvent } from "./events";
-import { observeMethod, observeSetter } from "./observers";
+import {
+	incrementalEvent,
+	isTag,
+	observeMethod,
+	observeProperty,
+	onAbort,
+} from "./observers";
 import { cleanStyleUrls, type MaskPath } from "./privacy";
 
 type RulePatch = Pick<
 	Extract<IncrementalData, { source: typeof SOURCE_STYLE_SHEET_RULE }>,
-	"adds" | "removes"
+	"adds" | "removes" | "replaceSync"
 >;
 type Root = Document | ShadowRoot;
 export type DocumentStyles = ReturnType<typeof observeStyles>;
@@ -45,28 +47,23 @@ function observeStyles(
 		}
 		adopted.delete(root);
 	}
-	function adopt(root: Root) {
+	function adopt(root: Root, list = root.adoptedStyleSheets) {
 		const id = idFor(root);
-		if (
-			id === undefined ||
-			id < 0 ||
-			signal.aborted ||
-			!root.adoptedStyleSheets
-		) {
+		if (id === undefined || id < 0 || signal.aborted || !list) {
 			return;
 		}
 		const previous = adopted.get(root);
-		const current = [...root.adoptedStyleSheets];
-		if (!previous && !current.length) {
+		if (!previous && !list.length) {
 			return;
 		}
 		if (
-			previous?.length === current.length &&
-			previous.every((s, i) => current[i] === s)
+			previous?.length === list.length &&
+			previous.every((s, i) => list[i] === s)
 		) {
 			return;
 		}
 		forget(root);
+		const current = [...list];
 		adopted.set(root, current);
 		const styles = [];
 		const styleIds = [];
@@ -84,16 +81,14 @@ function observeStyles(
 			roots.add(root);
 			styleIds.push(styleId);
 		}
-		emit({
-			type: EVENT_INCREMENTAL_SNAPSHOT,
-			timestamp: Date.now(),
-			data: {
+		emit(
+			incrementalEvent({
 				source: SOURCE_ADOPTED_STYLE_SHEET,
 				id,
 				styles: styles.length ? styles : undefined,
 				styleIds,
-			},
-		});
+			})
+		);
 	}
 	function sheetTarget(
 		sheet: CSSStyleSheet
@@ -120,7 +115,8 @@ function observeStyles(
 		return undefined;
 	}
 	const pending = new Map<CSSStyleSheet, CSSRule | undefined>();
-	const assignments = new Set<Root>();
+	const assignments = new Map<Root, CSSStyleSheet[] | undefined>();
+	let scheduled = false;
 	function beginEdit(sheet: CSSStyleSheet) {
 		const owner = sheet.ownerNode;
 		if (!owner || edited.has(owner)) {
@@ -140,32 +136,41 @@ function observeStyles(
 		owner: NonNullable<ReturnType<typeof sheetTarget>>,
 		patch?: RulePatch
 	) {
-		if (patch && beginEdit(sheet)) {
-			emit({
-				type: EVENT_INCREMENTAL_SNAPSHOT,
-				timestamp: Date.now(),
-				data: { source: SOURCE_STYLE_SHEET_RULE, ...owner, ...patch },
-			});
-			return;
+		if (!patch || !beginEdit(sheet)) {
+			const replaceSync = sheetText(sheet, maskPath);
+			if (replaceSync === undefined) {
+				return;
+			}
+			patch = { replaceSync };
 		}
-		const replaceSync = sheetText(sheet, maskPath);
-		if (replaceSync !== undefined) {
-			emit({
-				type: EVENT_INCREMENTAL_SNAPSHOT,
-				timestamp: Date.now(),
-				data: { source: SOURCE_STYLE_SHEET_RULE, ...owner, replaceSync },
-			});
+		emit(
+			incrementalEvent({ source: SOURCE_STYLE_SHEET_RULE, ...owner, ...patch })
+		);
+	}
+	function schedule() {
+		if (!scheduled) {
+			scheduled = true;
+			queueMicrotask(flush);
 		}
 	}
 	function flush() {
+		scheduled = false;
 		if (signal.aborted) {
 			return;
 		}
-		for (const root of assignments) {
-			adopt(root);
+		const roots = [...assignments.keys()];
+		for (const root of roots) {
+			const list = assignments.get(root);
+			if (assignments.delete(root)) {
+				adopt(root, list);
+			}
 		}
-		assignments.clear();
-		for (const [sheet, rule] of pending) {
+		const changes = [...pending.keys()];
+		for (const sheet of changes) {
+			const rule = pending.get(sheet);
+			if (!pending.delete(sheet)) {
+				continue;
+			}
 			const node = sheet.ownerNode;
 			if (!node) {
 				adopt(doc);
@@ -192,7 +197,6 @@ function observeStyles(
 					: undefined
 			);
 		}
-		pending.clear();
 	}
 	function queueSheetChange(sheet: CSSStyleSheet | null, rule?: CSSRule) {
 		if (!sheet || signal.aborted) {
@@ -202,16 +206,14 @@ function observeStyles(
 			queueSheetChange(sheet.parentStyleSheet);
 			return;
 		}
-		if (!pending.size) {
-			queueMicrotask(flush);
-		}
+		schedule();
 		const single =
 			beginEdit(sheet) && (!pending.has(sheet) || pending.get(sheet) === rule);
 		pending.set(sheet, single ? rule : undefined);
 	}
 	function syncText(node: Node | null) {
 		if (
-			isStyleElement(node, win) &&
+			isStyleElement(node) &&
 			(edited.has(node) || CSS_IMPORT.test(node.textContent ?? ""))
 		) {
 			queueSheetChange(node.sheet);
@@ -219,15 +221,54 @@ function observeStyles(
 		}
 		return false;
 	}
+	const hooks = new WeakMap<object, ReturnType<typeof observeAdoptions>>();
+	function observeAdoptions(proto: object) {
+		const controller = new AbortController();
+		const roots = new Map<object, Root>();
+		function queue(target: object, list: unknown) {
+			const root = roots.get(target);
+			if (!root) {
+				return;
+			}
+			schedule();
+			assignments.set(root, Array.isArray(list) ? list : undefined);
+		}
+		for (const slot of ["get", "set"] as const) {
+			observeProperty(
+				proto,
+				"adoptedStyleSheets",
+				slot,
+				queue,
+				controller.signal
+			);
+		}
+		const group = { controller, roots };
+		hooks.set(proto, group);
+		return group;
+	}
 	function watch(root: Root, local: AbortSignal) {
-		adopt(root);
 		if (!win) {
 			return;
 		}
+		const proto: object =
+			root === doc ? win.Document.prototype : Object.getPrototypeOf(root);
+		const list = root.adoptedStyleSheets;
+		const group = hooks.get(proto) ?? observeAdoptions(proto);
+		group.roots.set(root, root);
+		onAbort(local, () => {
+			assignments.delete(root);
+			forget(root);
+			group.roots.delete(root);
+			if (!group.roots.size) {
+				group.controller.abort();
+				hooks.delete(proto);
+			}
+		});
+		adopt(root, list);
 		const loaded = ({ target }: Event) => {
 			if (
-				target instanceof win.HTMLLinkElement ||
-				(isStyleElement(target, win) &&
+				isTag(target, "link") ||
+				(isStyleElement(target) &&
 					target.sheet &&
 					Array.prototype.some.call(target.sheet.cssRules, isImportRule))
 			) {
@@ -238,21 +279,6 @@ function observeStyles(
 		root.addEventListener("error", loaded, { capture: true, signal: local });
 	}
 	if (win) {
-		for (const proto of [win.Document.prototype, win.ShadowRoot.prototype]) {
-			observeSetter(
-				proto,
-				"adoptedStyleSheets",
-				(root) => {
-					if (root instanceof win.Document || root instanceof win.ShadowRoot) {
-						if (!assignments.size) {
-							queueMicrotask(flush);
-						}
-						assignments.add(root);
-					}
-				},
-				signal
-			);
-		}
 		for (const method of [
 			"insertRule",
 			"deleteRule",
@@ -328,5 +354,5 @@ function observeStyles(
 			);
 		}
 	}
-	return { watch, forget, flush, syncText };
+	return { watch, flush, syncText };
 }

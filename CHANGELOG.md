@@ -1,10 +1,13 @@
 # Changelog
 
-## 1.0.1
+## 1.1.0
 
-- The source, tests and benchmarks are public at [databuddy-analytics/recount](https://github.com/databuddy-analytics/recount).
-- The npm package links to the repository and is published with npm provenance.
-- No code changes from 1.0.0.
+- Use `includeContext` to identify which panel a visitor interacted with. When reading a visual recording, `includeNotices` adds labeled status and alert changes to the timeline. Both options are off by default. Leave them off when exporting timelines for the strict 1.0.0 reader.
+- Pass an iterable of events to `replayActions` to read across decoded chunks and stop at the first matching action.
+- Reduce snapshot memory and skip repeated edits when the masked text stays the same. Existing replay files still work.
+- Keep the cursor and scroll positions in sync when seeking backward. Preserve form edits and stylesheet changes when controls move between frames and open shadow trees.
+- Strip private query parameters from more CSS URLs and respect consent and blocking changes in frames. Capture stops if the host declines a required privacy snapshot.
+- Review the [source, tests and benchmarks](https://github.com/databuddy-analytics/recount) under the MIT license. The npm package includes provenance linking it to the build.
 
 ## 1.0.0
 

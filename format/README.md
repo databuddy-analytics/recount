@@ -52,6 +52,10 @@ Node types 0–5 mean document, doctype, element, text, CDATA and comment in tha
 
 Use `kind` to select fields. A click can have coordinates, an input can have checked state, a media signal can have playback position, and form signals carry the browser trust flag. That flag alone cannot establish human intent. `nodeId` identifies the original target. Optional `target` describes the nearest control or fallback element. Labels are explicit public identifiers. An error contains a category and optional target. A timeline omits field values, arbitrary payloads, page text and DOM snapshots. A submission does not establish whether a transaction succeeded.
 
+An optional `notices` field on a `changes` entry contains a nonempty array of objects such as `{"nodeId":32,"role":"alert","label":"quantity-unavailable"}`. Each item has a node ID, a role of `alert` or `status` and a nonempty public `data-replay-label`. Omit the field when no notices apply. A notice reports a DOM change. CSS visibility and server outcomes are outside the format.
+
+A target or notice may include a nonempty string `context`, for example `{"tag":"button","label":"retry","context":"north"}`. It identifies the enclosing section at the time of the event. Recount uses the nearest public ancestor label within the same document, skipping form labels and options. It omits context when the ancestor has the same label as the target or no label is available. This field alone cannot identify which request caused a status change.
+
 ## Compact event rows
 
 The writer packs the scroll event above into a timestamp and four motion columns.

@@ -1,12 +1,21 @@
 import {
 	isElement,
+	inlineStyle,
+	localName,
+	nodeProperty,
+	scrollPosition,
 	isShadowRoot,
+	isTag,
 	hasAncestor,
+	incrementalEvent,
 	BLOCKED,
 	BLOCK_CLASS,
 	MASK_CLASS,
 	composedParent,
 	observeMethod,
+	onAbort,
+	recordingGuard,
+	sameOriginDocument,
 } from "./observers";
 import {
 	EVENT_FULL_SNAPSHOT,
@@ -34,27 +43,58 @@ import type { observeInteractions } from "./interactions";
 import {
 	cleanRecorderEvent,
 	cleanStyleUrls,
+	ignoredAttribute,
 	isNumericDisplay,
 	maskText,
+	unchangedAttribute,
 	type MaskPath,
 } from "./privacy";
 import type { DocumentStyles, styleObserver } from "./styles";
 
 type Root = Document | ShadowRoot;
+type NodeIds = WeakMap<Node, number>;
+
+interface WatchedRoot {
+	controller: AbortController;
+	observer: MutationObserver;
+	interactions?: ReturnType<typeof observeInteractions>;
+}
+
+const ATTRIBUTE_PROTOTYPE: object = Object.freeze(Object.create(null));
 const PRIVATE_TAGS = ["textarea", "title"];
 const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
 const PRIVATE = `${PRIVATE_TAGS.join(",")},${EDITABLE},.rr-mask`;
 const UNMASK = "[data-replay-unmask]";
 
-function privateDisplay(node: Element) {
-	return isNumericDisplay(node.localName) && hasAncestor(node, PRIVATE);
+function protectedBy(node: Node, selector: string): boolean {
+	if (!nodeProperty(node, "isConnected") || hasAncestor(node, selector)) {
+		return true;
+	}
+	const owner = nodeProperty(node, "ownerDocument") ?? node;
+	if (owner === document) {
+		return false;
+	}
+	const view = "defaultView" in owner && owner.defaultView;
+	if (!view || sameOriginDocument(view) !== owner) {
+		return true;
+	}
+	const frame = view.frameElement;
+	return !frame || protectedBy(frame, selector);
 }
 
-function boundaryChanged(target: Element, name: string, old: string | null) {
+function privateDisplay(node: Element) {
+	return isNumericDisplay(node.localName) && protectedBy(node, PRIVATE);
+}
+
+function boundaryChanged(
+	target: Element,
+	name: string,
+	old: string | null,
+	value: string | null
+) {
 	switch (name) {
 		case "class": {
-			const current =
-				Element.prototype.getAttribute.call(target, "class") ?? "";
+			const current = value ?? "";
 			if (!current.includes("rr-") && !old?.includes("rr-")) {
 				return false;
 			}
@@ -71,9 +111,7 @@ function boundaryChanged(target: Element, name: string, old: string | null) {
 		}
 		case "data-replay-unmask":
 		case "data-replay-block": {
-			return (
-				(old !== null) !== Element.prototype.hasAttribute.call(target, name)
-			);
+			return (old !== null) !== (value !== null);
 		}
 		default: {
 			return false;
@@ -89,27 +127,21 @@ function dialogMode(node: Element) {
 
 function styleChange(
 	target: Element,
-	previous: string | null,
+	previous: string,
 	before: CSSStyleDeclaration
-): StyleChange | string | null {
-	const win = target.ownerDocument.defaultView;
-	if (
-		!win ||
-		!(target instanceof win.HTMLElement || target instanceof win.SVGElement)
-	) {
-		return target.getAttribute("style");
+): StyleChange | undefined {
+	const after = inlineStyle(target);
+	if (!after) {
+		return;
 	}
-	before.cssText = previous ?? "";
-	const after = target.style;
+	before.cssText = previous;
 	const changes: StyleChange = {};
-	for (let i = 0; i < before.length; i++) {
-		const name = before.item(i);
+	for (const name of before) {
 		if (!after.getPropertyValue(name)) {
 			changes[name] = false;
 		}
 	}
-	for (let i = 0; i < after.length; i++) {
-		const name = after.item(i);
+	for (const name of after) {
 		const value = after.getPropertyValue(name);
 		const priority = after.getPropertyPriority(name);
 		if (
@@ -125,14 +157,9 @@ function styleChange(
 export const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
 
 export function isStyleElement(
-	target: EventTarget | null,
-	win: typeof window | null
+	target: EventTarget | null
 ): target is HTMLStyleElement | SVGStyleElement {
-	return (
-		!!win &&
-		(target instanceof win.HTMLStyleElement ||
-			target instanceof win.SVGStyleElement)
-	);
+	return isElement(target) && target.localName === "style" && "sheet" in target;
 }
 
 export function isImportRule(rule: CSSRule | undefined): rule is CSSImportRule {
@@ -182,6 +209,10 @@ interface Observers {
 	interactions?: typeof observeInteractions;
 	styles?: ReturnType<typeof styleObserver>;
 	frames?: typeof frameConnections;
+	current?: {
+		idFor: (node: Node) => number | undefined;
+		emit: (event: ReplayEvent) => void;
+	};
 }
 
 export function startRecording(
@@ -192,7 +223,7 @@ export function startRecording(
 	let stopped = false;
 	let drain: ((replacing?: boolean) => void) | undefined;
 	const { signal } = config;
-	const active = () => !stopped && (config.active?.() ?? true);
+	const active = recordingGuard(config, () => stopped, fail);
 	function disconnect() {
 		drain = undefined;
 		stopped = true;
@@ -216,24 +247,31 @@ export function startRecording(
 			disconnect();
 		}
 	}
-	function snapshot() {
-		if (!active() || config.beforeSnapshot?.() === false || stopped) {
+	function snapshot(required = false) {
+		if (!active()) {
 			return;
 		}
-		drain?.(true);
-		if (stopped) {
-			return;
-		}
-		current?.abort();
-		const controller = new AbortController();
-		current = controller;
 		try {
+			if (config.beforeSnapshot?.() === false || stopped) {
+				if (required === true && !stopped) {
+					disconnect();
+					config.onError?.(new Error("Required privacy snapshot declined"));
+				}
+				return;
+			}
+			drain?.(true);
+			if (stopped) {
+				return;
+			}
+			current?.abort();
+			const controller = new AbortController();
+			current = controller;
 			const flush = observeDocument(
 				config,
 				observers,
 				controller.signal,
 				active,
-				snapshot,
+				() => snapshot(true),
 				fail
 			);
 			if (!controller.signal.aborted) {
@@ -252,7 +290,7 @@ export function startRecording(
 	) {
 		stopped = true;
 	} else {
-		signal?.addEventListener("abort", disconnect, { once: true });
+		onAbort(signal, disconnect);
 		snapshot();
 	}
 	return { stop, snapshot };
@@ -306,7 +344,7 @@ function observeDocument(
 				maskDisplayValues: config.maskDisplayValues,
 				maskPath: config.maskPath,
 			});
-			if (clean) {
+			if (clean && !signal.aborted) {
 				config.emit(clean);
 			}
 		} catch (error) {
@@ -315,57 +353,55 @@ function observeDocument(
 	};
 	let lastId = 0;
 	const nextId = () => ++lastId;
-	const ids = new WeakMap<Node, number>();
-	function assignId(node: Node) {
+	const documents = new WeakMap<Node, NodeIds>();
+	function captureDocument(doc: Document) {
+		const ids: NodeIds = new WeakMap();
+		documents.set(doc, ids);
+		return serializeNode(doc, textPolicy(doc), ids);
+	}
+	function idsFor(node: Node) {
+		return documents.get(nodeProperty(node, "ownerDocument") ?? node);
+	}
+	function assignId(node: Node, ids: NodeIds) {
 		const id = nextId();
 		ids.set(node, id);
 		return id;
 	}
 	const elementMethods = Element.prototype;
 
-	const roots = new Map<
-		Root,
-		{
-			controller: AbortController;
-			observer: MutationObserver;
-			flushInteractions: (() => void) | undefined;
+	const roots = new Map<Root, WatchedRoot>();
+	function forDocument(doc: Document, visit: (state: WatchedRoot) => void) {
+		for (const [root, state] of roots) {
+			if (root === doc || root.ownerDocument === doc) {
+				visit(state);
+			}
 		}
-	>();
+	}
 	const afterCapture: (() => void)[] = [];
 	const blocked = config.recordIframes ? BLOCKED : `${BLOCKED},iframe`;
 	const idFor = (node: Node): number | undefined => {
-		if (!node.isConnected || hasAncestor(node, blocked)) {
+		if (protectedBy(node, blocked)) {
 			return;
 		}
-		const owner = node.ownerDocument ?? node;
-		if (owner !== document && !ids.has(owner)) {
-			return;
-		}
-		if (owner !== document && "defaultView" in owner) {
-			const frame = owner.defaultView?.frameElement;
-			if (!frame || !frame.isConnected || hasAncestor(frame, blocked)) {
-				return;
-			}
-		}
-		return ids.get(node) ?? -1;
+		const ids = idsFor(node);
+		return ids && (ids.get(node) ?? -1);
 	};
 	function flushScrolls() {
 		layout?.disconnect();
 		initialScrolls.clear();
-		for (const [id, node] of pendingScrolls) {
-			if (!node.isConnected || ids.get(node) !== id) {
-				continue;
+		pendingScrolls.forEach((node, id) => {
+			if (
+				!nodeProperty(node, "isConnected") ||
+				idsFor(node)?.get(node) !== id
+			) {
+				return;
 			}
-			const { scrollLeft: x, scrollTop: y } = node;
+			const { x, y } = scrollPosition(node);
 			if ((x || y) && idFor(node) === id) {
-				emit({
-					type: EVENT_INCREMENTAL_SNAPSHOT,
-					timestamp: Date.now(),
-					data: { source: SOURCE_SCROLL, id, x, y },
-				});
+				emit(incrementalEvent({ source: SOURCE_SCROLL, id, x, y }));
 				initialScrolls.set(id, { x, y });
 			}
-		}
+		});
 		pendingScrolls.clear();
 	}
 	const frames = config.recordIframes
@@ -376,14 +412,18 @@ function observeDocument(
 				signal,
 				active,
 				watch,
-				unwatch,
+				unwatch: (doc) => {
+					unwatch(doc);
+					prune();
+				},
 				flushAttachments,
-				capture: (doc) => serializeNode(doc, textPolicy(doc)),
+				capture: captureDocument,
+				isPrivate: (frame) => protectedBy(frame, PRIVATE),
 				messages: config.frameMessages,
 			})
 		: undefined;
 	const textPolicy = (node: Node) =>
-		hasAncestor(node, PRIVATE)
+		protectedBy(node, PRIVATE)
 			? "private"
 			: config.maskText === false || hasAncestor(node, UNMASK)
 				? "visible"
@@ -414,7 +454,7 @@ function observeDocument(
 	function serializeText(
 		node: Node,
 		policy: Policy,
-		parent = node.parentElement?.localName
+		parent: string | undefined
 	) {
 		const value = node.nodeValue ?? "";
 		if (config.recordInputs === false && parent === "textarea") {
@@ -424,7 +464,7 @@ function observeDocument(
 			if (CSS_IMPORT.test(value)) {
 				const owner = node.parentElement;
 				const win = owner?.ownerDocument.defaultView;
-				if (!win || !isStyleElement(owner, win)) {
+				if (!win || !isStyleElement(owner)) {
 					return "";
 				}
 				let sheet = owner.sheet;
@@ -442,37 +482,46 @@ function observeDocument(
 		}
 		return policy === "visible" ? value : maskText(value);
 	}
+	function textNode(
+		node: Node,
+		policy: Policy,
+		ids: NodeIds,
+		parent: string | undefined
+	): SerializedNode {
+		const text: SerializedNode = {
+			type: NODE_TEXT,
+			textContent: serializeText(node, policy, parent),
+			id: assignId(node, ids),
+		};
+		if (parent === "style") {
+			text.isStyle = true;
+		}
+		return text;
+	}
 	function serializeNode(
 		node: Node,
 		policy: Policy,
+		ids: NodeIds,
 		inserted = false
 	): SerializedNode | undefined {
-		if (node.nodeType === 3) {
-			const parent = node.parentElement?.localName;
-			const text: SerializedNode = {
-				type: NODE_TEXT,
-				textContent: serializeText(node, policy, parent),
-				id: assignId(node),
-			};
-			if (parent === "style") {
-				text.isStyle = true;
-			}
-			return text;
+		const type = node.nodeType;
+		if (type === 3) {
+			return textNode(node, policy, ids, node.parentElement?.localName);
 		}
-		if (node.nodeType === 10) {
+		if (type === 10) {
 			return {
 				type: NODE_DOCUMENT_TYPE,
 				name: node.nodeName,
 				publicId: "",
 				systemId: "",
-				id: assignId(node),
+				id: assignId(node, ids),
 			};
 		}
-		if (node.nodeType === 9 && "compatMode" in node && "doctype" in node) {
-			const id = assignId(node);
+		if (type === 9 && "compatMode" in node && "doctype" in node) {
+			const id = assignId(node, ids);
 			const result: SerializedNode = {
 				type: NODE_DOCUMENT,
-				childNodes: serializeChildren(node, policy),
+				childNodes: serializeChildren(node.firstChild, policy, ids),
 				id,
 			};
 			if (node.compatMode === "BackCompat" && node.doctype) {
@@ -485,7 +534,7 @@ function observeDocument(
 		if (!isElement(node)) {
 			return;
 		}
-		const tagName = node.localName;
+		const tagName = localName(node);
 		if (
 			tagName === "script" ||
 			tagName === "noscript" ||
@@ -495,9 +544,9 @@ function observeDocument(
 		) {
 			return;
 		}
-		const id = assignId(node);
+		const id = assignId(node, ids);
 		const hasAttributes = elementMethods.hasAttributes.call(node);
-		const attrs: Attributes = hasAttributes ? Object.create(null) : {};
+		const attrs: Attributes = Object.create(ATTRIBUTE_PROTOTYPE);
 		const result: SerializedNode = {
 			type: NODE_ELEMENT,
 			tagName,
@@ -509,7 +558,7 @@ function observeDocument(
 			(hasAttributes || tagName === "iframe") &&
 			elementMethods.matches.call(node, blocked)
 		) {
-			const rect = node.getBoundingClientRect();
+			const rect = elementMethods.getBoundingClientRect.call(node);
 			attrs.rr_width = `${rect.width}px`;
 			attrs.rr_height = `${rect.height}px`;
 			return result;
@@ -533,65 +582,66 @@ function observeDocument(
 				attrs.rr_open_mode = dialogMode(node);
 			}
 		}
-		const win = node.ownerDocument.defaultView;
-		if (win) {
-			if (
-				config.recordInputs === false &&
-				(tagName === "input" || tagName === "textarea" || tagName === "select")
-			) {
-				delete attrs.value;
-				delete attrs.checked;
-			} else if (tagName === "input" && node instanceof win.HTMLInputElement) {
-				attrs.value = node.value;
-				if (node.checked) {
-					attrs.checked = true;
-				} else {
+		switch (tagName) {
+			case "input":
+			case "textarea":
+			case "select":
+				if (config.recordInputs === false) {
+					delete attrs.value;
 					delete attrs.checked;
+				} else if (isTag(node, "input")) {
+					attrs.value = node.value;
+					if (node.checked) {
+						attrs.checked = true;
+					} else {
+						delete attrs.checked;
+					}
+				} else if (isTag(node, "textarea")) {
+					attrs.value = node.value;
 				}
-			} else if (
-				tagName === "textarea" &&
-				node instanceof win.HTMLTextAreaElement
-			) {
-				attrs.value = node.value;
-			} else if (
-				(tagName === "video" || tagName === "audio") &&
-				observers.interactions &&
-				config.recordMedia !== false &&
-				node instanceof win.HTMLMediaElement
-			) {
-				if (!node.paused) {
-					attrs.rr_mediaState = "played";
-				}
-				if (node.currentTime) {
-					attrs.rr_mediaCurrentTime = node.currentTime;
-				}
-				if (node.playbackRate !== 1) {
-					attrs.rr_mediaPlaybackRate = node.playbackRate;
-				}
-				if (node.volume !== 1) {
-					attrs.rr_mediaVolume = node.volume;
-				}
-			} else if (
-				((tagName === "link" && node instanceof win.HTMLLinkElement) ||
-					(tagName === "style" && isStyleElement(node, win))) &&
-				node.sheet &&
-				(tagName === "link" || needsSheet(node, node.sheet))
-			) {
-				const css = sheetText(node.sheet, config.maskPath);
-				if (css !== undefined) {
-					attrs._cssText = css;
-					if (tagName === "style") {
-						observers.styles?.edited.add(node);
-						return result;
+				break;
+			case "video":
+			case "audio":
+				if (
+					observers.interactions &&
+					config.recordMedia !== false &&
+					isTag(node, tagName)
+				) {
+					if (!node.paused) {
+						attrs.rr_mediaState = "played";
+					}
+					if (node.currentTime) {
+						attrs.rr_mediaCurrentTime = node.currentTime;
+					}
+					if (node.playbackRate !== 1) {
+						attrs.rr_mediaPlaybackRate = node.playbackRate;
+					}
+					if (node.volume !== 1) {
+						attrs.rr_mediaVolume = node.volume;
 					}
 				}
-			} else if (
-				frames &&
-				tagName === "iframe" &&
-				node instanceof win.HTMLIFrameElement
-			) {
-				afterCapture.push(() => frames.watchFrame(node));
-			}
+				break;
+			case "link":
+			case "style":
+				if (
+					(isTag(node, "link") || isStyleElement(node)) &&
+					node.sheet &&
+					(tagName === "link" || needsSheet(node, node.sheet))
+				) {
+					const css = sheetText(node.sheet, config.maskPath);
+					if (css !== undefined) {
+						attrs._cssText = css;
+						if (tagName === "style") {
+							observers.styles?.edited.add(node);
+							return result;
+						}
+					}
+				}
+				break;
+			case "iframe":
+				if (frames && isTag(node, tagName)) {
+					afterCapture.push(() => frames.watchFrame(node));
+				}
 		}
 		if (inserted && layout && !document.hidden) {
 			if (!pendingScrolls.size) {
@@ -599,16 +649,18 @@ function observeDocument(
 			}
 			pendingScrolls.set(id, node);
 		} else {
-			const { scrollLeft, scrollTop } = node;
-			if (scrollLeft) {
-				attrs.rr_scrollLeft = scrollLeft;
+			const { x, y } = scrollPosition(node);
+			if (x) {
+				attrs.rr_scrollLeft = x;
 			}
-			if (scrollTop) {
-				attrs.rr_scrollTop = scrollTop;
+			if (y) {
+				attrs.rr_scrollTop = y;
 			}
 		}
-		const root = node.shadowRoot;
-		if (!node.firstChild && !root) {
+		const form = tagName === "form";
+		const root = form ? null : node.shadowRoot;
+		const first = form ? nodeProperty(node, "firstChild") : node.firstChild;
+		if (!first && !root) {
 			return result;
 		}
 		let childPolicy: Policy = policy;
@@ -625,33 +677,50 @@ function observeDocument(
 				childPolicy = "visible";
 			}
 		}
-		serializeChildren(node, childPolicy, result.childNodes, inserted);
+		if (first?.nodeType === 3 && !first.nextSibling) {
+			result.childNodes = [textNode(first, childPolicy, ids, tagName)];
+		} else {
+			serializeChildren(first, childPolicy, ids, result.childNodes, inserted);
+		}
 		if (root) {
 			result.isShadowHost = true;
 			if (roots.has(root)) {
 				unwatch(root);
 			}
 			ids.set(root, id);
-			serializeChildren(root, childPolicy, result.childNodes, inserted);
+			serializeChildren(
+				root.firstChild,
+				childPolicy,
+				ids,
+				result.childNodes,
+				inserted,
+				true
+			);
 			afterCapture.push(() => watch(root));
 		}
 		return result;
 	}
 	function serializeChildren(
-		parent: Node,
+		first: ChildNode | null,
 		policy: Policy,
+		ids: NodeIds,
 		output: SerializedNode[] = [],
-		inserted = false
+		inserted = false,
+		isShadow = false
 	) {
-		const isShadow = isShadowRoot(parent);
-		for (let child = parent.firstChild; child; child = child.nextSibling) {
-			const snap = serializeNode(child, policy, inserted);
+		let child = first;
+		while (child) {
+			const snap = serializeNode(child, policy, ids, inserted);
 			if (snap) {
 				if (isShadow) {
 					snap.isShadow = true;
 				}
 				output.push(snap);
 			}
+			child =
+				snap?.type === NODE_ELEMENT && snap.tagName === "form"
+					? nodeProperty(child, "nextSibling")
+					: child.nextSibling;
 		}
 		return output;
 	}
@@ -663,17 +732,16 @@ function observeDocument(
 		}
 	}
 	function recordMutations(records: MutationRecord[], doc: Document) {
-		if (signal.aborted || !active()) {
+		const ids = documents.get(doc);
+		if (!ids || signal.aborted || !active()) {
 			return;
 		}
 		if (roots.size > 1 && records.some((record) => record.addedNodes.length)) {
-			for (const [root, { observer }] of roots) {
-				if (root === doc || root.ownerDocument === doc) {
-					for (const record of observer.takeRecords()) {
-						records.push(record);
-					}
+			forDocument(doc, ({ observer }) => {
+				for (const record of observer.takeRecords()) {
+					records.push(record);
 				}
-			}
+			});
 		}
 		const data: MutationData = {
 			source: SOURCE_MUTATION,
@@ -682,97 +750,193 @@ function observeDocument(
 			texts: [],
 			attributes: [],
 		};
-		const adds = new Set<Node>();
-		const texts = new Set<Node>();
+		const adds = new Map<Node, MutationRecord>();
+		const removals: MutationRecord[] = [];
+		const texts = new Map<Node, string | null>();
 		const changed = new Map<Element, Record<string, string | null>>();
 		const stylesheet = styles.get(doc);
-		for (const record of records) {
+		let relabeled: Set<Node> | undefined;
+		records.forEach((record) => {
 			const { target, attributeName: name } = record;
+			if (frames && idsFor(target) !== ids) {
+				return;
+			}
 			if (name && isElement(target)) {
 				if (
-					!ids.has(target) ||
+					ignoredAttribute(name) ||
 					(name === "value" && privateDisplay(target)) ||
 					(config.recordInputs === false &&
 						(name === "value" || name === "checked") &&
 						!isNumericDisplay(target.localName))
 				) {
-					continue;
+					return;
 				}
 				const key =
 					name === "href" &&
-					elementMethods.hasAttribute.call(target, "xlink:href")
+					record.attributeNamespace === "http://www.w3.org/1999/xlink"
 						? "xlink:href"
 						: name;
-				const attrs = changed.get(target);
-				if (attrs && Object.getOwnPropertyDescriptor(attrs, key)) {
-					continue;
-				}
-				if (
-					boundaryChanged(target, key, record.oldValue) &&
-					target.isConnected
-				) {
-					refresh();
-					return;
-				}
-				if (attrs) {
-					Object.defineProperty(attrs, key, {
-						value: record.oldValue,
-						enumerable: true,
-						configurable: true,
-						writable: true,
-					});
-				} else {
-					changed.set(
-						target,
-						key === "class"
-							? { class: record.oldValue }
-							: { [key]: record.oldValue }
-					);
+				const attrs: Record<string, string | null> =
+					changed.get(target) ?? Object.create(ATTRIBUTE_PROTOTYPE);
+				if (!(key in attrs)) {
+					attrs[key] = record.oldValue;
+					changed.set(target, attrs);
 				}
 			} else if (
 				stylesheet?.syncText(
 					record.type === "characterData" ? target.parentNode : target
 				)
 			) {
-				continue;
+				return;
 			} else if (record.type === "characterData") {
-				texts.add(target);
+				if (!texts.has(target)) {
+					texts.set(target, record.oldValue);
+				}
 			} else {
-				const parentId = ids.get(target);
-				for (const removed of record.removedNodes) {
-					const id = ids.get(removed);
-					if (id && parentId) {
-						data.removes.push({
-							id,
-							parentId,
-							...(isShadowRoot(target) ? { isShadow: true } : {}),
-						});
-						ids.delete(removed);
-					}
+				if (record.removedNodes.length) {
+					removals.push(record);
 				}
 				for (const added of record.addedNodes) {
-					adds.add(added);
+					adds.set(added, record);
 				}
 			}
-		}
-		if (data.removes.length) {
-			prune();
-		}
-		function hasAddedAncestor(node: Node | null) {
-			if (!adds.size) {
+		});
+		function inChangedSubtree(node: Node | null, labels?: Set<Node>) {
+			if (!adds.size && !labels) {
 				return false;
 			}
 			for (let current = node; current; current = composedParent(current)) {
-				if (adds.has(current)) {
+				if (adds.has(current) || labels?.has(current)) {
 					return true;
 				}
 			}
 			return false;
 		}
+		let previousStyle: CSSStyleDeclaration | undefined;
+		let visibleParent: Node | null = null;
+		let attributeTargets: Map<number, Element> | undefined;
+		let needsSnapshot = false;
+		changed.forEach((attributes, target) => {
+			const id = ids.get(target);
+			if (!id || needsSnapshot) {
+				return;
+			}
+			const added = inChangedSubtree(target);
+			let patch: AttributeMutation["attributes"] | undefined;
+			for (const key of Object.keys(attributes)) {
+				const value = elementMethods.getAttribute.call(target, key);
+				const old = attributes[key] ?? null;
+				if (
+					boundaryChanged(target, key, old, value) &&
+					nodeProperty(target, "isConnected")
+				) {
+					needsSnapshot = true;
+					return;
+				}
+				if (added || unchangedAttribute(key, old, value)) {
+					Reflect.deleteProperty(attributes, key);
+					continue;
+				}
+				if (!patch) {
+					const parent = composedParent(target);
+					if (
+						parent && parent === visibleParent
+							? elementMethods.matches.call(target, blocked)
+							: idFor(target) === undefined
+					) {
+						continue;
+					}
+					visibleParent = parent;
+					patch = attributes;
+					data.attributes.push({ id, attributes });
+				}
+				if (key === "data-replay-label") {
+					(relabeled ??= new Set()).add(target);
+				}
+				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
+					(attributeTargets ??= new Map()).set(id, target);
+				}
+				if (key === "style" && value !== null && old !== null) {
+					previousStyle ??= doc.createElement("div").style;
+					patch.style = styleChange(target, old, previousStyle) ?? value;
+				} else {
+					patch[key] = value;
+					if (
+						key === "open" &&
+						value !== null &&
+						target.localName === "dialog"
+					) {
+						patch.rr_open_mode = dialogMode(target);
+					}
+				}
+			}
+		});
+		if (needsSnapshot) {
+			refresh();
+			return;
+		}
+		if (relabeled || removals.length) {
+			const affected = (node: Node) =>
+				!nodeProperty(node, "isConnected") ||
+				(frames && idsFor(node) !== ids) ||
+				inChangedSubtree(node, relabeled);
+			forDocument(doc, ({ interactions }) => {
+				interactions?.flushMotion(affected);
+				interactions?.inputs?.commitMoved(affected);
+			});
+		}
+		for (const record of removals) {
+			const { target, removedNodes, addedNodes } = record;
+			const parentId = ids.get(target);
+			if (!parentId) {
+				continue;
+			}
+			const replacement =
+				removedNodes.length === 1 && addedNodes.length === 1
+					? addedNodes[0]
+					: undefined;
+			for (const removed of removedNodes) {
+				const id = ids.get(removed);
+				if (!id) {
+					continue;
+				}
+				ids.delete(removed);
+				if (
+					removed.nodeType === 3 &&
+					replacement?.nodeType === 3 &&
+					adds.get(replacement) === record &&
+					!removed.parentNode &&
+					removed.ownerDocument === doc &&
+					!adds.has(removed) &&
+					!ids.has(replacement) &&
+					replacement.parentNode === target &&
+					replacement.parentElement?.localName !== "style"
+				) {
+					adds.delete(replacement);
+					ids.set(replacement, id);
+					texts.set(replacement, texts.get(removed) ?? removed.nodeValue);
+					texts.delete(removed);
+					continue;
+				}
+				data.removes.push({
+					id,
+					parentId,
+					...(isShadowRoot(target) ? { isShadow: true } : {}),
+				});
+			}
+		}
+		if (data.removes.length) {
+			prune();
+		}
 		const inserted = new Set<Node>();
-		function recordInsertion(node: Node) {
-			const parent = node.parentNode;
-			if (!parent || inserted.has(node) || hasAddedAncestor(parent)) {
+		const recordInsertion = (node: Node) => {
+			const parent = nodeProperty(node, "parentNode");
+			if (
+				!parent ||
+				inserted.has(node) ||
+				inChangedSubtree(parent) ||
+				(frames && idsFor(node) !== ids)
+			) {
 				return;
 			}
 			const parentId = idFor(parent);
@@ -789,12 +953,12 @@ function observeDocument(
 				if (adds.has(anchor)) {
 					run.push(anchor);
 				}
-				anchor = anchor.nextSibling;
+				anchor = nodeProperty(anchor, "nextSibling");
 			}
 			let next = anchor ? (ids.get(anchor) ?? null) : null;
 			for (const item of run.reverse()) {
 				inserted.add(item);
-				const snapshot = serializeNode(item, policy, true);
+				const snapshot = serializeNode(item, policy, ids, true);
 				if (!snapshot) {
 					continue;
 				}
@@ -804,90 +968,43 @@ function observeDocument(
 				data.adds.push({ parentId, nextId: next, node: snapshot });
 				next = snapshot.id;
 			}
-		}
-		for (const item of adds) {
+		};
+		for (const item of adds.keys()) {
 			recordInsertion(item);
 		}
-		for (const node of texts) {
+		texts.forEach((old, node) => {
 			const id = idFor(node);
-			if (id && id > 0 && !hasAddedAncestor(node)) {
-				data.texts.push({ id, value: serializeText(node, textPolicy(node)) });
+			if (!id || id < 0 || inChangedSubtree(node)) {
+				return;
 			}
-		}
-		let previousStyle: CSSStyleDeclaration | undefined;
-		let visibleParent: Node | null = null;
-		let attributeTargets: Map<number, Element> | undefined;
-		for (const [target, attributes] of changed) {
-			if (hasAddedAncestor(target)) {
-				continue;
+			const policy = textPolicy(node);
+			const parent = node.parentElement?.localName;
+			const value = serializeText(node, policy, parent);
+			if (
+				parent !== "style" &&
+				old?.length === value.length &&
+				(policy === "visible" ? old : maskText(old)) === value
+			) {
+				return;
 			}
-			let change: AttributeMutation | undefined;
-			for (const key of Object.keys(attributes)) {
-				const value = elementMethods.getAttribute.call(target, key);
-				if (attributes[key] === value && key !== "open") {
-					Reflect.deleteProperty(attributes, key);
-					continue;
-				}
-				if (!change) {
-					const parent = composedParent(target);
-					const id =
-						parent && parent === visibleParent
-							? elementMethods.matches.call(target, blocked)
-								? undefined
-								: ids.get(target)
-							: idFor(target);
-					if (!id || id < 0) {
-						break;
-					}
-					visibleParent = parent;
-					change = { id, attributes };
-					data.attributes.push(change);
-				}
-				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
-					(attributeTargets ??= new Map()).set(change.id, target);
-				}
-				if (key === "style" && value !== null && attributes.style !== null) {
-					previousStyle ??= doc.createElement("div").style;
-					change.attributes.style = styleChange(
-						target,
-						attributes.style ?? null,
-						previousStyle
-					);
-				} else {
-					change.attributes[key] = value;
-					if (
-						target.localName === "dialog" &&
-						key === "open" &&
-						value !== null
-					) {
-						change.attributes.rr_open_mode = dialogMode(target);
-					}
-				}
-			}
-		}
+			data.texts.push({ id, value });
+		});
 		if (
 			data.adds.length ||
 			data.removes.length ||
 			data.texts.length ||
 			data.attributes.length
 		) {
-			emit(
-				{
-					type: EVENT_INCREMENTAL_SNAPSHOT,
-					timestamp: Date.now(),
-					data,
-				},
-				doc.baseURI,
-				attributeTargets
-			);
+			emit(incrementalEvent(data), doc.baseURI, attributeTargets);
 		}
 		flushAttachments();
 	}
 
 	const styles = new WeakMap<Document, DocumentStyles>();
 	function unwatch(root: Root) {
-		styles.get(isShadowRoot(root) ? root.ownerDocument : root)?.forget(root);
-		roots.get(root)?.controller.abort();
+		const watched = roots.get(root);
+		watched?.interactions?.drain();
+		watched?.controller.abort();
 		roots.delete(root);
 	}
 	function prune() {
@@ -898,14 +1015,37 @@ function observeDocument(
 			}
 		}
 	}
+	function flushTarget(node: Node, doc: Document) {
+		let scope: Root = doc;
+		if (roots.size > 1) {
+			const root = Node.prototype.getRootNode.call(node);
+			if (isShadowRoot(root)) {
+				flushTarget(root.host, doc);
+				scope = root;
+			}
+		}
+		const records = roots.get(scope)?.observer.takeRecords();
+		if (records?.length) {
+			recordMutations(records, doc);
+		}
+	}
 	function watch(root: Root) {
-		if (roots.has(root) || signal.aborted) {
+		const ids = idsFor(root);
+		if (!ids || roots.has(root) || signal.aborted) {
 			return;
 		}
-		const controller = new AbortController();
-
-		const local = controller.signal;
 		const doc = isShadowRoot(root) ? root.ownerDocument : root;
+		const embedding: Element[] = [];
+		for (let owner = doc; owner !== document;) {
+			const frame = owner.defaultView?.frameElement;
+			if (!frame) {
+				return;
+			}
+			embedding.push(frame);
+			owner = frame.ownerDocument;
+		}
+		const controller = new AbortController();
+		const local = controller.signal;
 		const observer = new MutationObserver((records) => {
 			try {
 				recordMutations(records, doc);
@@ -918,21 +1058,81 @@ function observeDocument(
 			childList: true,
 			attributes: true,
 			attributeOldValue: true,
-			characterData: true,
+			characterDataOldValue: true,
 		});
-		local.addEventListener("abort", () => observer.disconnect(), {
-			once: true,
-		});
-		const flushInteractions = observers.interactions?.(
+		onAbort(local, () => observer.disconnect());
+		const watched: WatchedRoot = { controller, observer };
+		const win = doc.defaultView;
+		roots.set(root, watched);
+		let replacement: Observers["current"];
+		watched.interactions = observers.interactions?.(
 			root,
-			idFor,
-			emit,
+			(node, mode) => {
+				if (local.aborted || (config.active && !active())) {
+					return;
+				}
+				if (mode === "queued" || mode === "commit") {
+					if (embedding.some((frame) => hasAncestor(frame, blocked))) {
+						return;
+					}
+					const owner = nodeProperty(node, "ownerDocument");
+					if ((owner ?? node) === doc) {
+						return hasAncestor(node, blocked) ? undefined : ids.get(node);
+					}
+					if (
+						mode !== "commit" ||
+						!owner ||
+						!roots.has(owner) ||
+						protectedBy(node, blocked)
+					) {
+						return;
+					}
+					return ids.get(node);
+				}
+				if (mode === "flush" && nodeProperty(node, "isConnected")) {
+					try {
+						flushTarget(node, nodeProperty(node, "ownerDocument") ?? doc);
+						if (signal.aborted) {
+							replacement = observers.current;
+							return replacement?.idFor(node);
+						}
+					} catch (error) {
+						fail(error);
+						return;
+					}
+				}
+				return local.aborted ? undefined : idFor(node);
+			},
+			(event) => {
+				if (!local.aborted) {
+					emit(event);
+				} else {
+					replacement?.emit(event);
+				}
+			},
 			local,
 			config
 		);
-		roots.set(root, { controller, observer, flushInteractions });
-		const win = doc.defaultView;
+		if (local.aborted) {
+			return;
+		}
+		roots.get(doc)?.interactions?.inputs?.watch(root, local);
 		if (!isShadowRoot(root) && win) {
+			if (watched.interactions) {
+				const options = { capture: true, passive: true, signal: local };
+				const drain = () =>
+					forDocument(doc, ({ interactions }) => interactions?.drain());
+				win.addEventListener("pagehide", drain, options);
+				win.addEventListener(
+					"visibilitychange",
+					() => {
+						if (doc.visibilityState === "hidden") {
+							drain();
+						}
+					},
+					options
+				);
+			}
 			if (observers.styles) {
 				styles.set(
 					doc,
@@ -943,16 +1143,14 @@ function observeDocument(
 				win.Element.prototype,
 				"attachShadow",
 				(host, result) => {
-					if (
-						host instanceof win.Element &&
-						result instanceof win.ShadowRoot &&
-						result.mode === "open"
-					) {
-						const id = idFor(host);
-						if (id && id > 0) {
-							ids.set(result, id);
-							watch(result);
-						}
+					const root = isElement(host) && host.shadowRoot;
+					if (!root || root !== result) {
+						return;
+					}
+					const id = idFor(root.host);
+					if (id && id > 0) {
+						idsFor(root)?.set(root, id);
+						watch(root);
 					}
 				},
 				local
@@ -961,19 +1159,17 @@ function observeDocument(
 		}
 		styles.get(doc)?.watch(root, local);
 	}
-	signal.addEventListener(
-		"abort",
-		() => {
-			layout?.disconnect();
-			pendingScrolls.clear();
-			for (const { controller } of roots.values()) {
-				controller.abort();
-			}
-			roots.clear();
-		},
-		{ once: true }
-	);
-	const node = serializeNode(document, textPolicy(document));
+	observers.current = { idFor, emit };
+	onAbort(signal, () => {
+		observers.current = undefined;
+		layout?.disconnect();
+		pendingScrolls.clear();
+		for (const { controller } of roots.values()) {
+			controller.abort();
+		}
+		roots.clear();
+	});
+	const node = captureDocument(document);
 	if (!node || signal.aborted) {
 		return;
 	}
@@ -992,7 +1188,7 @@ function observeDocument(
 	watch(document);
 	flushAttachments();
 	return (replacing = false) => {
-		for (const [root, { observer, flushInteractions }] of roots) {
+		for (const [root, { observer, interactions }] of roots) {
 			if (!replacing) {
 				const records = observer.takeRecords();
 				if (records.length) {
@@ -1002,7 +1198,7 @@ function observeDocument(
 					);
 				}
 			}
-			flushInteractions?.();
+			interactions?.drain();
 		}
 		if (replacing) {
 			return;

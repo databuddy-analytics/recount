@@ -1,13 +1,34 @@
 import { BLOCK_CLASS } from "./observers";
 import {
+	applyAdditions,
 	discreteAction,
+	isMovement,
+	type Movement,
 	type MediaKind,
 	type PointerKind,
 	replayClock,
 } from "./actions";
-import { EventType, IncrementalSource, NodeType, type reasons } from "./codes";
+import {
+	type reasons,
+	EVENT_FULL_SNAPSHOT,
+	EVENT_INCREMENTAL_SNAPSHOT,
+	EVENT_META,
+	NODE_DOCUMENT,
+	NODE_ELEMENT,
+	NODE_TEXT,
+	SOURCE_DRAG,
+	SOURCE_INPUT,
+	SOURCE_MEDIA_INTERACTION,
+	SOURCE_MOUSE_INTERACTION,
+	SOURCE_MUTATION,
+	SOURCE_SCROLL,
+	SOURCE_SELECTION,
+	SOURCE_TOUCH_MOVE,
+	SOURCE_VIEWPORT_RESIZE,
+} from "./codes";
 import type {
 	IncrementalData,
+	MutationData,
 	ReplayEvent,
 	SerializedNode,
 	Viewport,
@@ -17,6 +38,15 @@ import { cleanReplayUrl, type MaskPath } from "./privacy";
 export interface TimelineOptions {
 	maskPath?: MaskPath;
 	recordMovement?: boolean;
+	includeNotices?: boolean;
+	includeContext?: boolean;
+}
+
+interface Notice {
+	nodeId: number;
+	role: "alert" | "status";
+	label: string;
+	context?: string;
 }
 
 export interface ActionTarget {
@@ -24,6 +54,7 @@ export interface ActionTarget {
 	role?: string;
 	type?: string;
 	label?: string;
+	context?: string;
 	disabled?: boolean;
 	expanded?: boolean;
 	invalid?: boolean;
@@ -47,6 +78,7 @@ const fields = new Set(
 const attributes = [
 	"role",
 	"type",
+	"for",
 	"data-replay-label",
 	"disabled",
 	"aria-disabled",
@@ -54,10 +86,12 @@ const attributes = [
 	"aria-invalid",
 ] as const;
 type Attribute = (typeof attributes)[number];
+const targetAttributes: ReadonlySet<string> = new Set(attributes);
 
 export function describeTarget(
 	name: string,
-	read: (name: Attribute) => unknown
+	read: (name: Attribute) => unknown,
+	wrappingLabel: () => unknown
 ): ActionTarget {
 	const tag = tags.has(name) ? name : "element";
 	const target: ActionTarget = { tag };
@@ -75,7 +109,16 @@ export function describeTarget(
 			target.type = fields.has(type) ? type : "text";
 		}
 	}
-	const label = read("data-replay-label");
+	let label = read("data-replay-label");
+	if (
+		label == null &&
+		(tag === "input" ||
+			tag === "select" ||
+			tag === "textarea" ||
+			tag === "button")
+	) {
+		label = wrappingLabel();
+	}
 	if (
 		tag !== "option" &&
 		role !== "option" &&
@@ -97,10 +140,38 @@ export function describeTarget(
 	return target;
 }
 
+function addContext<T>(
+	target: ActionTarget | Notice,
+	node: T,
+	parent: (node: T) => T | null | undefined,
+	describe: (node: T) => ActionTarget | undefined,
+	cache?: Map<T, string | undefined>
+) {
+	const path: T[] | undefined = cache && [];
+	let context: string | undefined;
+	for (let owner = parent(node); owner; owner = parent(owner)) {
+		if (cache?.has(owner)) {
+			context = cache.get(owner);
+			break;
+		}
+		path?.push(owner);
+		const ancestor = describe(owner);
+		if (ancestor?.label && ancestor.tag !== "label") {
+			context = ancestor.label;
+			break;
+		}
+	}
+	path?.forEach((entry) => cache?.set(entry, context));
+	if (context && context !== target.label) {
+		target.context = context;
+	}
+}
+
 export function nearestControl<T>(
 	node: T | null | undefined,
 	parent: (node: T) => T | null | undefined,
-	describe: (node: T) => ActionTarget | undefined
+	describe: (node: T) => ActionTarget | undefined,
+	includeContext?: boolean
 ) {
 	let fallback: ActionTarget | undefined;
 	for (let current = node; current; current = parent(current)) {
@@ -109,6 +180,9 @@ export function nearestControl<T>(
 			continue;
 		}
 		if (target.role || target.label || controls.has(target.tag)) {
+			if (includeContext) {
+				addContext(target, current, parent, describe);
+			}
 			return target;
 		}
 		fallback ??= target;
@@ -149,6 +223,7 @@ export type Signal =
 			removed: number;
 			text: number;
 			attributes: number;
+			notices?: Notice[];
 	  }
 	| (Targeted<"submit" | "reset"> & { userTriggered: boolean })
 	| (Targeted<"invalid"> & {
@@ -173,13 +248,13 @@ export function activity(
 	target?: ActionTarget,
 	trusted?: boolean
 ): Activity | undefined {
-	if (data.source === IncrementalSource.ViewportResize) {
+	if (data.source === SOURCE_VIEWPORT_RESIZE) {
 		return { kind: "resize", width: data.width, height: data.height };
 	}
-	if (data.source === IncrementalSource.Scroll) {
+	if (data.source === SOURCE_SCROLL) {
 		return { kind: "scroll", nodeId: data.id, target, x: data.x, y: data.y };
 	}
-	if (data.source === IncrementalSource.Selection) {
+	if (data.source === SOURCE_SELECTION) {
 		return { kind: "selection", ranges: data.ranges.length };
 	}
 
@@ -189,7 +264,7 @@ export function activity(
 	}
 	if (action.kind === "input") {
 		if (
-			data.source === IncrementalSource.Input &&
+			data.source === SOURCE_INPUT &&
 			(target?.type === "checkbox" || target?.type === "radio") &&
 			typeof data.isChecked === "boolean"
 		) {
@@ -197,7 +272,7 @@ export function activity(
 		}
 		return { ...action, target };
 	}
-	if (data.source === IncrementalSource.MouseInteraction) {
+	if (data.source === SOURCE_MOUSE_INTERACTION) {
 		return {
 			...action,
 			target,
@@ -206,7 +281,7 @@ export function activity(
 			y: finite(data.y),
 		};
 	}
-	if (data.source === IncrementalSource.MediaInteraction) {
+	if (data.source === SOURCE_MEDIA_INTERACTION) {
 		return {
 			...action,
 			target,
@@ -220,126 +295,370 @@ export function activity(
 }
 
 export function movement(
-	data: Extract<IncrementalData, { positions: unknown }>,
+	data: Movement,
 	point: (typeof data.positions)[number],
 	target?: ActionTarget
 ): Activity {
 	const kind =
-		data.source === IncrementalSource.Drag
+		data.source === SOURCE_DRAG
 			? "drag"
-			: data.source === IncrementalSource.TouchMove
+			: data.source === SOURCE_TOUCH_MOVE
 				? "touchMove"
 				: "move";
 	return { kind, nodeId: point.id, x: point.x, y: point.y, target };
 }
 
+interface Disclosure {
+	next: Map<number | null, number | null>;
+	previous: Map<number | null, number | null>;
+	summary?: Entry;
+}
+
+function link(panel: Disclosure, before: number | null, after: number | null) {
+	panel.next.set(before, after);
+	panel.previous.set(after, before);
+}
+
 interface Entry {
-	parent?: number;
+	parent?: Entry;
+	shadow?: boolean;
 	children?: Set<number>;
-	name?: string;
-	attrs?: Partial<Record<Attribute, unknown>>;
+	disclosure?: Disclosure;
+	name?: string | null;
+	attrs?: Record<string, unknown>;
 	blocked?: boolean;
 	blockClass?: boolean;
 }
 
-function targetIndex() {
+function wrappingLabel(entry: Entry) {
+	for (
+		let node = entry;
+		!node.shadow && node.parent?.name;
+		node = node.parent
+	) {
+		if (node.parent.name === "label") {
+			const attrs = node.parent.attrs;
+			return attrs?.for == null ? attrs?.["data-replay-label"] : undefined;
+		}
+	}
+	return;
+}
+
+function hidesNotices(entry: Entry) {
+	const { name, attrs, parent } = entry;
+	return (
+		attrs?.hidden != null ||
+		attrs?.["aria-hidden"] === "true" ||
+		(name === "dialog" && attrs?.open == null) ||
+		(parent?.disclosure !== undefined &&
+			parent.attrs?.open == null &&
+			parent.disclosure.summary !== entry)
+	);
+}
+
+function parentOf(entry: Entry) {
+	return entry.name ? entry.parent : undefined;
+}
+
+function targetIndex({
+	includeNotices,
+	includeContext,
+	recordMovement,
+}: TimelineOptions) {
 	const nodes = new Map<number, Entry>();
-	function remove(id: number) {
-		const pending = [id];
-		for (let key = pending.pop(); key !== undefined; key = pending.pop()) {
-			const entry = nodes.get(key);
-			if (!entry) {
-				continue;
+	const textOwners = recordMovement ? new Map<number, Entry>() : undefined;
+	const pending = includeNotices
+		? {
+				changed: new Set<number>(),
+				revealed: new Set<number>(),
+				panels: new Set<Entry>(),
 			}
+		: undefined;
+
+	function entryFor(id: number) {
+		let entry = nodes.get(id);
+		if (!entry) {
+			entry = {};
+			nodes.set(id, entry);
+		}
+		return entry;
+	}
+
+	function refreshSummary(parent: Entry) {
+		const disclosure = parent.disclosure;
+		if (!disclosure) {
+			return;
+		}
+		let id = disclosure.next.get(null);
+		while (id != null) {
+			const child = nodes.get(id);
+			if (child?.name === "summary") {
+				if (child !== disclosure.summary && parent.attrs?.open == null) {
+					pending?.revealed.add(id);
+				}
+				disclosure.summary = child;
+				return;
+			}
+			id = disclosure.next.get(id);
+		}
+		disclosure.summary = undefined;
+	}
+
+	function remove(id: number, parentId?: number) {
+		const parent =
+			nodes.get(id)?.parent ??
+			(parentId === undefined ? undefined : nodes.get(parentId));
+		parent?.children?.delete(id);
+		const panel = parent?.disclosure;
+		if (parent && panel?.next.has(id)) {
+			link(panel, panel.previous.get(id) ?? null, panel.next.get(id) ?? null);
+			panel.previous.delete(id);
+			panel.next.delete(id);
+			if (nodes.get(id) === panel.summary) {
+				pending?.panels.add(parent);
+			}
+		}
+		const stack = [id];
+		for (let key = stack.pop(); key !== undefined; key = stack.pop()) {
+			const children = nodes.get(key)?.children;
 			nodes.delete(key);
-			if (entry.parent !== undefined) {
-				nodes.get(entry.parent)?.children?.delete(key);
-			}
-			if (entry.children) {
-				for (const child of entry.children) {
-					pending.push(child);
+			textOwners?.delete(key);
+			if (children) {
+				for (const child of children) {
+					stack.push(child);
 				}
 			}
 		}
 	}
 
-	function update(id: number, changes: Record<string, unknown>) {
+	function update(id: number, changes: Record<string, unknown>, live = true) {
 		const node = nodes.get(id);
 		if (!node) {
 			return;
 		}
-		if (changes["data-replay-block"] !== undefined) {
-			node.blocked = changes["data-replay-block"] !== null;
-		}
-		if (changes.class !== undefined) {
-			node.blockClass =
-				typeof changes.class === "string" && BLOCK_CLASS.test(changes.class);
-		}
-		for (const name of attributes) {
-			if (changes[name] !== undefined) {
+		for (const name of Object.keys(changes)) {
+			const value = changes[name];
+			if (name === "data-replay-block") {
+				node.blocked = value != null;
+			} else if (name === "class") {
+				node.blockClass = typeof value === "string" && BLOCK_CLASS.test(value);
+			} else if (pending && name === "open" && node.name === "details") {
 				node.attrs ??= {};
-				node.attrs[name] = changes[name];
+				if (live && value != null && node.attrs.open == null) {
+					node.children?.forEach((child) => {
+						if (nodes.get(child) !== node.disclosure?.summary) {
+							pending.revealed.add(child);
+						}
+					});
+				}
+				node.attrs.open = value;
+			} else if (
+				pending &&
+				(name === "hidden" ||
+					name === "aria-hidden" ||
+					(name === "open" && node.name === "dialog"))
+			) {
+				const wasHidden = live && hidesNotices(node);
+				node.attrs ??= {};
+				node.attrs[name] =
+					name === "aria-hidden" && typeof value === "string"
+						? value.toLowerCase()
+						: value;
+				if (wasHidden && !hidesNotices(node)) {
+					pending.revealed.add(id);
+				}
+			} else if (targetAttributes.has(name)) {
+				node.attrs ??= {};
+				if (
+					live &&
+					pending &&
+					(name === "role" || name === "data-replay-label") &&
+					node.attrs[name] !== value
+				) {
+					pending.changed.add(id);
+				}
+				node.attrs[name] = value;
 			}
 		}
 	}
 
-	function add(node: SerializedNode, parent?: number) {
-		const pending = [{ node, parent }];
-		for (let next = pending.pop(); next; next = pending.pop()) {
-			const { node: child, parent: parentId } = next;
-			if (!("childNodes" in child)) {
-				continue;
+	function rememberText(node: SerializedNode, owner: Entry) {
+		if (textOwners && node.type === NODE_TEXT) {
+			textOwners.set(node.id, owner);
+			(owner.children ??= new Set()).add(node.id);
+		}
+	}
+	function add(
+		node: SerializedNode,
+		parentId?: number,
+		nextId?: number | null,
+		previousId?: number | null
+	) {
+		const parent = parentId === undefined ? undefined : entryFor(parentId);
+		const panel = parent?.disclosure;
+		if (parent && panel && !panel.next.has(node.id)) {
+			const anchor =
+				nextId ?? (previousId != null ? panel.next.get(previousId) : null);
+			const after = anchor != null && panel.next.has(anchor) ? anchor : null;
+			link(panel, panel.previous.get(after) ?? null, node.id);
+			link(panel, node.id, after);
+			if (node.type === NODE_ELEMENT && node.tagName === "summary") {
+				pending?.panels.add(parent);
 			}
-			const entry: Entry = {
-				parent: parentId,
-				name: child.type === NodeType.Element ? child.tagName : "",
-			};
-			const previous = nodes.get(child.id);
-			if (previous?.name === undefined) {
-				entry.children = previous?.children;
-			} else {
-				remove(child.id);
+		}
+		if (!("childNodes" in node)) {
+			if (parent) {
+				rememberText(node, parent);
 			}
-			nodes.set(child.id, entry);
-			if (parentId !== undefined) {
-				let owner = nodes.get(parentId);
-				if (!owner) {
-					owner = {};
-					nodes.set(parentId, owner);
+			return;
+		}
+		if (node.type === NODE_DOCUMENT && parent?.children) {
+			for (const id of parent.children) {
+				if (nodes.get(id)?.name === null) {
+					remove(id);
 				}
+			}
+		}
+		const stack = [{ node, parent }];
+		for (let next = stack.pop(); next; next = stack.pop()) {
+			const { node: child, parent: owner } = next;
+			let entry = entryFor(child.id);
+			if (entry.name !== undefined) {
+				remove(child.id);
+				entry = entryFor(child.id);
+			}
+			entry.parent = owner;
+			if (child.isShadow) {
+				entry.shadow = true;
+			}
+			entry.name = child.type === NODE_ELEMENT ? child.tagName : null;
+			if (pending && entry.name === "details") {
+				const panel: Disclosure = { previous: new Map(), next: new Map() };
+				let before: number | null = null;
+				for (const item of child.childNodes) {
+					if (panel.previous.has(item.id)) {
+						continue;
+					}
+					link(panel, before, item.id);
+					before = item.id;
+					if (item.type === NODE_ELEMENT && item.tagName === "summary") {
+						panel.summary ??= entryFor(item.id);
+					}
+				}
+				link(panel, before, null);
+				entry.disclosure = panel;
+			}
+			if (owner) {
 				(owner.children ??= new Set()).add(child.id);
 			}
-			if (child.type === NodeType.Element && child.attributes) {
-				update(child.id, child.attributes);
+			if (child.type === NODE_ELEMENT && child.attributes) {
+				update(
+					child.id,
+					child.attributes,
+					parentId !== undefined && node.type !== NODE_DOCUMENT
+				);
 			}
 			for (const item of child.childNodes) {
-				pending.push({ node: item, parent: child.id });
+				if ("childNodes" in item) {
+					stack.push({ node: item, parent: entry });
+				} else if (textOwners) {
+					rememberText(item, entry);
+				}
 			}
 		}
 	}
 
-	function parent(entry: Entry) {
-		return entry.parent === undefined ? undefined : nodes.get(entry.parent);
-	}
 	function describe(entry: Entry) {
-		return entry.name
-			? describeTarget(entry.name, (key) => entry.attrs?.[key])
-			: undefined;
+		if (!entry.name) {
+			return;
+		}
+		return describeTarget(
+			entry.name,
+			(key) => entry.attrs?.[key],
+			() => wrappingLabel(entry)
+		);
 	}
-	function resolve(id: number) {
-		const start = nodes.get(id);
+
+	function blocked(start: Entry | undefined, visibility?: Map<Entry, boolean>) {
+		const path: Entry[] | undefined = visibility && [];
 		let depth = 0;
-		for (let entry = start; entry; entry = parent(entry)) {
+		let excluded = false;
+		for (let entry = start; entry; entry = entry.parent) {
 			if (++depth > nodes.size) {
 				throw new TypeError("Cyclic recording hierarchy");
 			}
-			if (entry.blocked || entry.blockClass) {
-				return null;
+			const known = visibility?.get(entry);
+			if (known !== undefined) {
+				excluded = known;
+				break;
+			}
+			path?.push(entry);
+			if (
+				entry.blocked ||
+				entry.blockClass ||
+				(visibility && hidesNotices(entry))
+			) {
+				excluded = true;
+				break;
 			}
 		}
-		return nearestControl(start, parent, describe);
+		path?.forEach((entry) => visibility?.set(entry, excluded));
+		return excluded;
 	}
-	return { add, remove, update, resolve };
+	function resolve(id: number) {
+		const start = nodes.get(id) ?? textOwners?.get(id);
+		return blocked(start)
+			? null
+			: nearestControl(start, parentOf, describe, includeContext);
+	}
+	function notices() {
+		if (!pending) {
+			return;
+		}
+		const { changed, revealed, panels } = pending;
+		panels.forEach(refreshSummary);
+		panels.clear();
+		for (const id of revealed) {
+			changed.add(id);
+			nodes.get(id)?.children?.forEach((child) => revealed.add(child));
+		}
+		revealed.clear();
+		if (!changed.size) {
+			return;
+		}
+		const result: Notice[] = [];
+		const visibility = new Map<Entry, boolean>();
+		const contexts = includeContext
+			? new Map<Entry, string | undefined>()
+			: undefined;
+		for (const nodeId of changed) {
+			const node = nodes.get(nodeId);
+			const role = node?.attrs?.role;
+			const label = node?.attrs?.["data-replay-label"];
+			if (
+				(role === "alert" || role === "status") &&
+				typeof label === "string" &&
+				label &&
+				node &&
+				node.name !== "option" &&
+				!blocked(node, visibility)
+			) {
+				const notice: Notice = { nodeId, role, label };
+				if (contexts) {
+					addContext(notice, node, parentOf, describe, contexts);
+				}
+				result.push(notice);
+			}
+		}
+		changed.clear();
+		return result.length ? result : undefined;
+	}
+	function insert(additions: MutationData["adds"]) {
+		applyAdditions(additions, nodes, ({ node, parentId, nextId, previousId }) =>
+			add(node, parentId, nextId, previousId)
+		);
+	}
+	return { add, insert, remove, update, resolve, notices };
 }
 
 export function* extractTimeline(
@@ -347,12 +666,12 @@ export function* extractTimeline(
 	options: TimelineOptions = {}
 ): Generator<TimelineEvent & { index: number }> {
 	const clock = replayClock();
-	let targets = targetIndex();
+	let targets = targetIndex(options);
 	let index = -1;
 	for (const event of events) {
 		index++;
 		const offsetMs = clock.advance(event);
-		if (event.type === EventType.Meta) {
+		if (event.type === EVENT_META) {
 			const { href, width, height } = event.data;
 			yield {
 				index,
@@ -364,28 +683,28 @@ export function* extractTimeline(
 			};
 			continue;
 		}
-		if (event.type === EventType.FullSnapshot) {
-			targets = targetIndex();
+		if (event.type === EVENT_FULL_SNAPSHOT) {
+			targets = targetIndex(options);
 			targets.add(event.data.node);
 			yield { index, offsetMs, kind: "snapshot" };
 			continue;
 		}
-		if (event.type !== EventType.IncrementalSnapshot) {
+		if (event.type !== EVENT_INCREMENTAL_SNAPSHOT) {
 			continue;
 		}
 
 		const { data } = event;
-		if (data.source === IncrementalSource.Mutation) {
-			for (const { id } of data.removes) {
-				targets.remove(id);
+		if (data.source === SOURCE_MUTATION) {
+			for (const { id, parentId } of data.removes) {
+				targets.remove(id, parentId);
 			}
-			for (const { node, parentId } of data.adds) {
-				targets.add(node, parentId);
+			if (data.adds.length) {
+				targets.insert(data.adds);
 			}
 			for (const { id, attributes } of data.attributes) {
 				targets.update(id, attributes);
 			}
-			yield {
+			const change: TimelineEvent & { index: number } = {
 				index,
 				offsetMs,
 				kind: "changes",
@@ -394,10 +713,15 @@ export function* extractTimeline(
 				text: data.texts.length,
 				attributes: data.attributes.length,
 			};
+			const notices = targets.notices();
+			if (notices) {
+				change.notices = notices;
+			}
+			yield change;
 			continue;
 		}
 
-		if ("positions" in data) {
+		if (isMovement(data)) {
 			if (!options.recordMovement) {
 				continue;
 			}

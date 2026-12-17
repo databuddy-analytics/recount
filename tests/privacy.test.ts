@@ -155,6 +155,45 @@ describe("cleanRecorderEvent", () => {
 		expect(node).toMatchObject({ attributes: { href: expected } });
 	});
 
+	test("omits preload candidates and cleans URLs ending at the end of CSS", () => {
+		for (const start of [
+			"url(",
+			'url("',
+			"url('",
+			'image-set("',
+			"-webkit-image-set('",
+		]) {
+			const path = "/account/938/avatar.png";
+			const node = cleanElement(
+				element({
+					imagesrcset: path + "?token=private 2x",
+					style: "background:" + start + path + "?token=private",
+				}),
+				(value) => value.replace("938", "*")
+			);
+			expect(node.attributes).toEqual({
+				style: "background:" + start + "/account/*/avatar.png",
+			});
+		}
+	});
+
+	test("CSS recovers after a broken string and keeps escaped line continuations", () => {
+		for (const newline of ["\n", "\r", "\r\n", "\f"]) {
+			for (const quote of ['"', "'"]) {
+				const start = "content:" + quote + "unfinished";
+				const prefix = start + newline + ";background:";
+				const source = "/invitations/123/photo?token=private";
+				const masked = "/invitations/*/photo";
+				const images = (url: string) => `url(${url}),image-set("${url}" 1x)`;
+				const clean = (style: string) =>
+					cleanElement(element({ style }), maskInvitation).attributes?.style;
+				expect(clean(prefix + images(source))).toBe(prefix + images(masked));
+				const continued = start + "\\" + newline + "url(/literal?text)" + quote;
+				expect(clean(continued)).toBe(continued);
+			}
+		}
+	});
+
 	test("retains local SVG resources and strips tokens from external ones", () => {
 		const node = cleanElement(
 			element({
@@ -260,10 +299,10 @@ describe("cleanRecorderEvent", () => {
 	test("cleans addresses inside inline styles, keeping inlined images", () => {
 		const icon = "url(data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)";
 		const node = element({
-			style: `background: url("/avatars/jane.png?token=secret"), ${icon}; width: 10px`,
+			style: `background: url("/avatars/user's (2).png?token=secret"), ${icon}; mask: url('#local')`,
 		});
 		expect(cleanElement(node).attributes?.style).toBe(
-			`background: url("/avatars/jane.png"), ${icon}; width: 10px`
+			`background: url("/avatars/user's%20(2).png"), ${icon}; mask: url('#local')`
 		);
 		const cleaned = cleanRecorderEvent({
 			type: EventType.IncrementalSnapshot,
@@ -279,7 +318,7 @@ describe("cleanRecorderEvent", () => {
 						attributes: {
 							style: {
 								"background-image": [
-									"url(/avatars/jane.png?token=secret)",
+									"url('/avatars/user(2).png?token=secret'), url(/logo?token=secret), url( /draft icon.png?token=secret )",
 									"important",
 								],
 							},
@@ -288,7 +327,47 @@ describe("cleanRecorderEvent", () => {
 				],
 			},
 		});
-		expect(JSON.stringify(cleaned)).not.toContain("token=secret");
+		const output = JSON.stringify(cleaned);
+		expect(output).toContain("/avatars/user(2).png");
+		expect(output).toContain("/draft%20icon.png");
+		expect(output).not.toContain("token=secret");
+	});
+
+	test("decodes CSS function and URL escapes before stripping private parameters", () => {
+		const style = String.raw`background: \url(/a?secret), u\72 l("/a\"b?secret"), \69mage-set('/b\27 c?secret' 1x type("image/png"), url(/d\(e\)\3f secret) 2x); content: "u\\rl(/text)"`;
+		const cleaned = cleanElement(element({ style })).attributes?.style;
+		expect(cleaned).toBe(
+			String.raw`background: \url(/a), u\72 l("/a%22b"), \69mage-set('/b\'c' 1x type("image/png"), url(/d\(e\)) 2x); content: "u\\rl(/text)"`
+		);
+		const escaped = String.raw`list-style: \000075\000072\00006c(/photo?secret)`;
+		expect(cleanElement(element({ style: escaped })).attributes?.style).toBe(
+			String.raw`list-style: \000075\000072\00006c(/photo)`
+		);
+	});
+
+	test("cleans image-set candidates without rewriting CSS strings or MIME types", () => {
+		const style = `background: image-set("/a(1).png?secret" 1x type("image/png"), url("/b?secret") 2x, '/c?secret' 3x); font: 16px Arial, "Open Sans"`;
+		expect(cleanElement(element({ style })).attributes?.style).toBe(
+			`background: image-set("/a(1).png" 1x type("image/png"), url("/b") 2x, '/c' 3x); font: 16px Arial, "Open Sans"`
+		);
+		const event = cleanRecorderEvent({
+			type: EventType.IncrementalSnapshot,
+			timestamp: 1,
+			data: {
+				source: IncrementalSource.StyleDeclaration,
+				id: 1,
+				index: [0],
+				set: {
+					property: "background",
+					value: `-webkit-image-set('https://cdn.test/logo?secret' 1x, "https://cdn.test/logo2#id" 2x)`,
+				},
+			},
+		});
+		expect(event?.data).toMatchObject({
+			set: {
+				value: `-webkit-image-set('https://cdn.test/logo' 1x, "https://cdn.test/logo2" 2x)`,
+			},
+		});
 	});
 
 	test("preserves styles, selectors and native stylesheet updates", () => {

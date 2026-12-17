@@ -268,6 +268,7 @@ const event = named(
 	])
 );
 
+const context = T.Optional(T.String({ minLength: 1 }));
 const target = T.Optional(
 	named(
 		"target",
@@ -276,6 +277,7 @@ const target = T.Optional(
 			role: T.Optional(text),
 			type: T.Optional(text),
 			label: T.Optional(text),
+			context,
 			disabled: T.Optional(flag),
 			expanded: T.Optional(flag),
 			invalid: T.Optional(flag),
@@ -321,6 +323,17 @@ const signal = named(
 			removed: count,
 			text: count,
 			attributes: count,
+			notices: T.Optional(
+				T.Array(
+					object({
+						nodeId: id,
+						role: values("alert", "status"),
+						label: T.String({ minLength: 1 }),
+						context,
+					}),
+					{ minItems: 1 }
+				)
+			),
 		}),
 		object({ ...form, kind: values("submit", "reset") }),
 		object({
