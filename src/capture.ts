@@ -1,6 +1,9 @@
 import {
 	isElement,
-	isElementTarget,
+	inlineStyle,
+	localName,
+	nodeProperty,
+	scrollPosition,
 	isShadowRoot,
 	isTag,
 	hasAncestor,
@@ -52,7 +55,7 @@ type Root = Document | ShadowRoot;
 interface WatchedRoot {
 	controller: AbortController;
 	observer: MutationObserver;
-	flushInteractions?: () => void;
+	interactions?: ReturnType<typeof observeInteractions>;
 }
 
 const PRIVATE_TAGS = ["textarea", "title"];
@@ -64,7 +67,7 @@ function protectedBy(node: Node, selector: string): boolean {
 	if (!node.isConnected || hasAncestor(node, selector)) {
 		return true;
 	}
-	const owner = node.ownerDocument ?? node;
+	const owner = nodeProperty(node, "ownerDocument") ?? node;
 	if (owner === document) {
 		return false;
 	}
@@ -124,15 +127,11 @@ function styleChange(
 	previous: string | null,
 	before: CSSStyleDeclaration
 ): StyleChange | string | null {
-	const win = target.ownerDocument.defaultView;
-	if (
-		!win ||
-		!(target instanceof win.HTMLElement || target instanceof win.SVGElement)
-	) {
-		return target.getAttribute("style");
+	const after = inlineStyle(target);
+	if (!after) {
+		return Element.prototype.getAttribute.call(target, "style");
 	}
 	before.cssText = previous ?? "";
-	const after = target.style;
 	const changes: StyleChange = {};
 	for (let i = 0; i < before.length; i++) {
 		const name = before.item(i);
@@ -159,9 +158,7 @@ export const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
 export function isStyleElement(
 	target: EventTarget | null
 ): target is HTMLStyleElement | SVGStyleElement {
-	return (
-		isElementTarget(target) && target.localName === "style" && "sheet" in target
-	);
+	return isElement(target) && target.localName === "style" && "sheet" in target;
 }
 
 export function isImportRule(rule: CSSRule | undefined): rule is CSSImportRule {
@@ -366,7 +363,7 @@ function observeDocument(
 		if (protectedBy(node, blocked)) {
 			return;
 		}
-		const owner = node.ownerDocument ?? node;
+		const owner = nodeProperty(node, "ownerDocument") ?? node;
 		if (owner !== document && !ids.has(owner)) {
 			return;
 		}
@@ -379,7 +376,7 @@ function observeDocument(
 			if (!node.isConnected || ids.get(node) !== id) {
 				return;
 			}
-			const { scrollLeft: x, scrollTop: y } = node;
+			const { x, y } = scrollPosition(node);
 			if ((x || y) && idFor(node) === id) {
 				emit(incrementalEvent({ source: SOURCE_SCROLL, id, x, y }));
 				initialScrolls.set(id, { x, y });
@@ -470,7 +467,8 @@ function observeDocument(
 		policy: Policy,
 		inserted = false
 	): SerializedNode | undefined {
-		if (node.nodeType === 3) {
+		const type = node.nodeType;
+		if (type === 3) {
 			const parent = node.parentElement?.localName;
 			const text: SerializedNode = {
 				type: NODE_TEXT,
@@ -482,7 +480,7 @@ function observeDocument(
 			}
 			return text;
 		}
-		if (node.nodeType === 10) {
+		if (type === 10) {
 			return {
 				type: NODE_DOCUMENT_TYPE,
 				name: node.nodeName,
@@ -491,11 +489,11 @@ function observeDocument(
 				id: assignId(node),
 			};
 		}
-		if (node.nodeType === 9 && "compatMode" in node && "doctype" in node) {
+		if (type === 9 && "compatMode" in node && "doctype" in node) {
 			const id = assignId(node);
 			const result: SerializedNode = {
 				type: NODE_DOCUMENT,
-				childNodes: serializeChildren(node, policy),
+				childNodes: serializeChildren(node.firstChild, policy),
 				id,
 			};
 			if (node.compatMode === "BackCompat" && node.doctype) {
@@ -508,7 +506,7 @@ function observeDocument(
 		if (!isElement(node)) {
 			return;
 		}
-		const tagName = node.localName;
+		const tagName = localName(node);
 		if (
 			tagName === "script" ||
 			tagName === "noscript" ||
@@ -532,7 +530,10 @@ function observeDocument(
 			(hasAttributes || tagName === "iframe") &&
 			elementMethods.matches.call(node, blocked)
 		) {
-			const rect = node.getBoundingClientRect();
+			const rect =
+				typeof node.getBoundingClientRect === "function"
+					? node.getBoundingClientRect()
+					: elementMethods.getBoundingClientRect.call(node);
 			attrs.rr_width = `${rect.width}px`;
 			attrs.rr_height = `${rect.height}px`;
 			return result;
@@ -623,16 +624,18 @@ function observeDocument(
 			}
 			pendingScrolls.set(id, node);
 		} else {
-			const { scrollLeft, scrollTop } = node;
-			if (scrollLeft) {
-				attrs.rr_scrollLeft = scrollLeft;
+			const { x, y } = scrollPosition(node);
+			if (x) {
+				attrs.rr_scrollLeft = x;
 			}
-			if (scrollTop) {
-				attrs.rr_scrollTop = scrollTop;
+			if (y) {
+				attrs.rr_scrollTop = y;
 			}
 		}
-		const root = node.shadowRoot;
-		if (!node.firstChild && !root) {
+		const form = tagName === "form";
+		const root = form ? null : node.shadowRoot;
+		const first = form ? nodeProperty(node, "firstChild") : node.firstChild;
+		if (!first && !root) {
 			return result;
 		}
 		let childPolicy: Policy = policy;
@@ -649,26 +652,33 @@ function observeDocument(
 				childPolicy = "visible";
 			}
 		}
-		serializeChildren(node, childPolicy, result.childNodes, inserted);
+		serializeChildren(first, childPolicy, result.childNodes, inserted);
 		if (root) {
 			result.isShadowHost = true;
 			if (roots.has(root)) {
 				unwatch(root);
 			}
 			ids.set(root, id);
-			serializeChildren(root, childPolicy, result.childNodes, inserted);
+			serializeChildren(
+				root.firstChild,
+				childPolicy,
+				result.childNodes,
+				inserted,
+				true
+			);
 			afterCapture.push(() => watch(root));
 		}
 		return result;
 	}
 	function serializeChildren(
-		parent: Node,
+		first: ChildNode | null,
 		policy: Policy,
 		output: SerializedNode[] = [],
-		inserted = false
+		inserted = false,
+		isShadow = false
 	) {
-		const isShadow = isShadowRoot(parent);
-		for (let child = parent.firstChild; child; child = child.nextSibling) {
+		let child = first;
+		while (child) {
 			const snap = serializeNode(child, policy, inserted);
 			if (snap) {
 				if (isShadow) {
@@ -676,6 +686,10 @@ function observeDocument(
 				}
 				output.push(snap);
 			}
+			child =
+				snap?.type === NODE_ELEMENT && snap.tagName === "form"
+					? nodeProperty(child, "nextSibling")
+					: child.nextSibling;
 		}
 		return output;
 	}
@@ -713,6 +727,9 @@ function observeDocument(
 		records.forEach((record) => {
 			const { target, attributeName: name } = record;
 			if (name && isElement(target)) {
+				if (name === "data-replay-label") {
+					roots.get(doc)?.interactions?.flushMotion?.();
+				}
 				if (
 					ignoredAttribute(name) ||
 					(name === "value" && privateDisplay(target)) ||
@@ -839,7 +856,7 @@ function observeDocument(
 		}
 		const inserted = new Set<Node>();
 		function recordInsertion(node: Node) {
-			const parent = node.parentNode;
+			const parent = nodeProperty(node, "parentNode");
 			if (!parent || inserted.has(node) || hasAddedAncestor(parent)) {
 				return;
 			}
@@ -857,7 +874,7 @@ function observeDocument(
 				if (adds.has(anchor)) {
 					run.push(anchor);
 				}
-				anchor = anchor.nextSibling;
+				anchor = nodeProperty(anchor, "nextSibling");
 			}
 			let next = anchor ? (ids.get(anchor) ?? null) : null;
 			for (const item of run.reverse()) {
@@ -960,7 +977,7 @@ function observeDocument(
 		const watched: WatchedRoot = { controller, observer };
 		roots.set(root, watched);
 		let replacement: Observers["current"];
-		watched.flushInteractions = observers.interactions?.(
+		watched.interactions = observers.interactions?.(
 			root,
 			(node, flushChanges) => {
 				if (local.aborted || (config.active && !active())) {
@@ -968,7 +985,7 @@ function observeDocument(
 				}
 				if (flushChanges && node.isConnected) {
 					try {
-						flushTarget(node, node.ownerDocument ?? doc);
+						flushTarget(node, nodeProperty(node, "ownerDocument") ?? doc);
 						if (signal.aborted) {
 							replacement = observers.current;
 							return replacement?.idFor(node);
@@ -1056,7 +1073,7 @@ function observeDocument(
 	watch(document);
 	flushAttachments();
 	return (replacing = false) => {
-		for (const [root, { observer, flushInteractions }] of roots) {
+		for (const [root, { observer, interactions }] of roots) {
 			if (!replacing) {
 				const records = observer.takeRecords();
 				if (records.length) {
@@ -1066,7 +1083,7 @@ function observeDocument(
 					);
 				}
 			}
-			flushInteractions?.();
+			interactions?.drain();
 		}
 		if (replacing) {
 			return;

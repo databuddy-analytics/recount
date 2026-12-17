@@ -8,6 +8,7 @@ import type {
 } from "../src/index";
 import {
 	EventType,
+	type IncrementalData,
 	IncrementalSource,
 	type SerializedElement,
 	type SerializedNode,
@@ -1439,6 +1440,143 @@ test("field names cannot hide a form's attributes during capture", async ({
 	});
 });
 
+test("form field names cannot redirect traversal or hide submits and resets", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const form = document.createElement("form");
+		form.dataset.replayLabel = "delivery";
+		form.onsubmit = (event) => event.preventDefault();
+		const field = form.appendChild(document.createElement("input"));
+		field.defaultValue = "X";
+		for (const name of [
+			"nodeType",
+			"localName",
+			"namespaceURI",
+			"parentNode",
+			"firstChild",
+			"nextSibling",
+			"shadowRoot",
+			"parentElement",
+			"assignedSlot",
+			"append",
+			"setAttribute",
+			"removeAttribute",
+		]) {
+			form.appendChild(document.createElement("input")).name = name;
+		}
+		form.hidden = true;
+		document.body.append(form, document.createElement("footer"));
+		const events: ReplayEvent[] = [];
+		const actions: string[] = [];
+		const headless = window.replayApp.recordHeadless({
+			emit(event) {
+				if (event.kind === "submit" || event.kind === "reset") {
+					actions.push(
+						[event.kind, event.target?.tag, event.target?.label].join("/")
+					);
+				}
+			},
+		});
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		form.className = "edited";
+		form.hidden = false;
+		document.body.append(document.createElement("aside"));
+		field.value = "secret";
+		form.requestSubmit();
+		form.reset();
+		field.click();
+		headless.stop();
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const state = {
+			actions,
+			fields: doc?.querySelectorAll("form input").length,
+			value: doc?.querySelector<HTMLInputElement>("form input")?.value,
+			order: !!doc?.querySelector("form.edited:not([hidden]) + footer + aside"),
+			hover: !!doc?.querySelector(
+				"body[data-rr-hover] form[data-rr-hover] input[data-rr-hover]"
+			),
+			leaked: JSON.stringify(events).includes("secret"),
+		};
+		player.destroy();
+		return state;
+	});
+	expect(result).toEqual({
+		actions: ["submit/form/delivery", "reset/form/delivery"],
+		fields: 13,
+		value: "*",
+		order: true,
+		hover: true,
+		leaked: false,
+	});
+});
+
+test("forms keep layout and scroll positions when fields share DOM property names", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		document.body.innerHTML = `
+			<form style="width:120px;height:48px;overflow:auto">
+				<div style="width:360px;height:240px"></div>
+				<input name="style"><input name="ownerDocument">
+				<input name="scrollTop"><input name="scrollLeft"><input name="scrollTo">
+			</form>
+			<form data-replay-block style="height:61px"><input name="getBoundingClientRect"></form>
+			<form><button name="remove">Remove</button></form>`;
+		const form = document.forms[0];
+		const discarded = document.forms[2];
+		if (!form || !discarded) {
+			throw new Error("Missing form");
+		}
+		const events: ReplayEvent[] = [];
+		Element.prototype.scrollTo.call(form, 6, 12);
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		document.body.removeChild(discarded);
+		form.setAttribute("style", "width:120px;height:72px;overflow:auto");
+		form.append(document.createElement("button"));
+		Element.prototype.scrollTo.call(form, 24, 36);
+		form.dispatchEvent(new Event("scroll"));
+		recorder.stop();
+		const file = window.recountFormat.encodeRecount({ kind: "replay", events });
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events: window.replayApp.decodeReplay(file),
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const copy = doc?.forms[0];
+		const blocked = doc?.forms[1];
+		const state = {
+			forms: doc?.forms.length,
+			height: copy?.offsetHeight,
+			inserted: !!copy?.querySelector("button"),
+			left: copy && Reflect.get(Element.prototype, "scrollLeft", copy),
+			top: copy && Reflect.get(Element.prototype, "scrollTop", copy),
+			blockedHeight: blocked?.offsetHeight,
+			blockedChildren: blocked?.childElementCount,
+		};
+		player.destroy();
+		return state;
+	});
+	expect(result).toEqual({
+		forms: 2,
+		height: 72,
+		inserted: true,
+		left: 24,
+		top: 36,
+		blockedHeight: 61,
+		blockedChildren: 0,
+	});
+});
+
 test("identical attributes cost no events and removing an inline style removes its attribute", async ({
 	page,
 }) => {
@@ -2021,9 +2159,14 @@ for (const { scale, expected } of [
 					clientY: 15,
 				})
 			);
+			const beforeRefresh = events.length;
+			recorder.snapshot();
 			recorder.stop();
 			const root = embed(document).body;
-			const player = window.replayApp.createPlayer({ root, events });
+			const player = window.replayApp.createPlayer({
+				root,
+				events: events.slice(0, beforeRefresh),
+			});
 			player.seek(player.duration);
 			const pointer = root.querySelector<HTMLElement>("iframe + div");
 			const frame = root.querySelector("iframe")?.getBoundingClientRect();
@@ -2035,12 +2178,139 @@ for (const { scale, expected } of [
 				dot.left + dot.width / 2 - frame.left,
 				dot.top + dot.height / 2 - frame.top,
 			];
+			player.append(events.slice(beforeRefresh));
+			player.seek(player.duration);
+			const hiddenAfterRefresh = pointer?.hidden;
 			player.destroy();
-			return coordinates;
+			return { coordinates, hiddenAfterRefresh };
 		}, scale);
-		expect(position).toEqual(expected);
+		expect(position).toEqual({
+			coordinates: expected,
+			hiddenAfterRefresh: true,
+		});
 	});
 }
+
+test("seeking across repeat snapshots keeps the last cursor without replaying a click or borrowing a new target", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const positions = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		let at = 0;
+		const recorder = window.replayApp.record({
+			emit: (e) => events.push({ ...e, timestamp: at }),
+		});
+		const button = document.querySelector("button");
+		if (!button) throw new Error("Missing control");
+		at = 10;
+		button.dispatchEvent(
+			new MouseEvent("click", { bubbles: true, clientX: 124, clientY: 32 })
+		);
+		button.before(document.createElement("div"));
+		at = 20;
+		recorder.snapshot();
+		at = 30;
+		recorder.snapshot();
+		at = 40;
+		button.dispatchEvent(
+			new PointerEvent("pointermove", {
+				bubbles: true,
+				clientX: 255,
+				clientY: 55,
+			})
+		);
+		at = 50;
+		recorder.snapshot();
+		at = 60;
+		history.pushState(null, "", "/finished");
+		recorder.snapshot();
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		const frame = document.querySelector("iframe");
+		const cursor = frame?.nextElementSibling;
+		if (!frame || !(cursor instanceof HTMLElement))
+			throw new Error("Missing player");
+		const path = [30, 50, 20, 0, 10, 60, 30].map((time) => {
+			player.seek(time);
+			if (cursor.hidden) return null;
+			const rect = cursor.getBoundingClientRect();
+			const origin = frame.getBoundingClientRect();
+			return [
+				rect.left + rect.width / 2 - origin.left,
+				rect.top + rect.height / 2 - origin.top,
+				!!frame.contentDocument?.querySelector("[data-rr-hover]"),
+				cursor.getAnimations().length,
+			];
+		});
+		player.destroy();
+		return path;
+	});
+	const clickPosition = [124, 32, false, 0];
+	expect(positions).toEqual([
+		clickPosition,
+		[255, 55, false, 0],
+		clickPosition,
+		null,
+		[124, 32, true, 1],
+		null,
+		clickPosition,
+	]);
+});
+
+test("appended snapshots distinguish late mouse batches from touch and resize", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const markers = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({
+				emit: (e) => events.push({ ...e, timestamp: 0 }),
+			})
+			.stop();
+		const snapshot = events.find((e) => e.type === 2);
+		if (!snapshot) throw new Error("Missing page");
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		const frame = document.querySelector("iframe");
+		const marker = frame?.nextElementSibling;
+		if (!frame || !(marker instanceof HTMLElement))
+			throw new Error("Missing pointer");
+		const id = snapshot.data.node.id;
+		const visible = [];
+		for (const data of [
+			{ source: 1, positions: [{ id, x: 99, y: 8, timeOffset: -25 }] },
+			{ source: 6, positions: [{ id, x: 99, y: 8, timeOffset: 0 }] },
+			{ source: 2, type: 9, id, x: 99, y: 8 },
+			{ source: 4, width: 600, height: 500 },
+		] satisfies IncrementalData[]) {
+			const start = player.duration;
+			const click: ReplayEvent = {
+				type: 3,
+				timestamp: start + 20,
+				data: { source: 2, type: 2, id, x: 70, y: 80 },
+			};
+			player.append([click, { type: 3, timestamp: start + 30, data }]);
+			player.append([{ ...snapshot, timestamp: start + 40 }]);
+			player.seek(start + 40);
+			const rect = marker.getBoundingClientRect();
+			visible.push(
+				marker.hidden
+					? null
+					: rect.left + rect.width / 2 - frame.getBoundingClientRect().left
+			);
+		}
+		player.destroy();
+		return visible;
+	});
+	expect(markers).toEqual([70, null, null, null]);
+});
 
 test("cursor and scroll follow playback time across edits, seeks, and idle gaps", async ({
 	page,
@@ -3833,6 +4103,186 @@ test("agents can separate a retry from hidden notices and previous frame history
 	expect(
 		parseRecount(encodeRecount({ kind: "timeline", events: trace }))
 	).toEqual({ kind: "timeline", events: trace });
+});
+
+test("identical controls and out-of-order notices retain their labeled section", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const { events, live } = await page.evaluate(async () => {
+		const events: ReplayEvent[] = [];
+		const live: TimelineEvent[] = [];
+		const panels = ["north", "west"].map((label) => {
+			const panel = document.body.appendChild(
+				document.createElement("article")
+			);
+			panel.dataset.replayLabel = label;
+			const root = panel.attachShadow({ mode: "open" });
+			const button = root.appendChild(document.createElement("button"));
+			button.dataset.replayLabel = "export";
+			const icon = button.appendChild(document.createElement("span"));
+			const status = root.appendChild(document.createElement("p"));
+			status.role = "status";
+			return { panel, icon, status };
+		});
+		const [a, b] = panels;
+		if (!a || !b) throw new Error("Missing panels");
+		const visual = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const headless = window.replayApp.recordHeadless({
+			includeContext: true,
+			emit: (event) => live.push(event),
+		});
+		a.icon.click();
+		b.icon.click();
+		b.status.dataset.replayLabel = "ready";
+		await Promise.resolve();
+		visual.snapshot();
+		a.status.dataset.replayLabel = "failed";
+		await Promise.resolve();
+		a.panel.dataset.replayLabel = "south";
+		a.icon.click();
+		a.status.dataset.replayLabel = "queued";
+		visual.stop();
+		headless.stop();
+		return { events, live };
+	});
+	const trace = [
+		...extractTimeline(events, { includeNotices: true, includeContext: true }),
+	];
+	for (const log of [live, trace]) {
+		expect(
+			log
+				.filter((e) => e.kind === "click")
+				.map((e) => [e.target?.context, e.target?.label])
+		).toEqual([
+			["north", "export"],
+			["west", "export"],
+			["south", "export"],
+		]);
+		expect(
+			parseRecount(encodeRecount({ kind: "timeline", events: log }))
+		).toEqual({ kind: "timeline", events: log });
+	}
+	expect(
+		trace.flatMap((e) =>
+			e.kind === "changes"
+				? (e.notices?.map((n) => [n.context, n.label]) ?? [])
+				: []
+		)
+	).toEqual([
+		["west", "ready"],
+		["north", "failed"],
+		["south", "queued"],
+	]);
+	expect(
+		JSON.stringify([...extractTimeline(events, { includeNotices: true })])
+	).not.toMatch(/north|west|south/);
+});
+
+test("batched movement, media and scroll use the section label at capture time", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<article data-replay-label="north"><button>Play</button><video></video></article>';
+		window.checkoutEvents = [];
+		window.timeline = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (e) => window.checkoutEvents.push(e),
+		});
+		window.activityRecorder = window.replayApp.recordHeadless({
+			recordMovement: true,
+			includeContext: true,
+			emit: (e) => window.timeline.push(e),
+		});
+	});
+	const button = page.locator("button");
+	await button.dispatchEvent("pointermove", { clientX: 10 });
+	await page.clock.runFor(60);
+	await button.dispatchEvent("pointermove", { clientX: 20 });
+	await page.clock.runFor(60);
+	const { events, live } = await page.evaluate(async () => {
+		const panel = document.querySelector("article");
+		if (!panel) throw new Error("Missing panel");
+		panel.dataset.replayLabel = "west";
+		await Promise.resolve();
+		panel.dataset.replayLabel = "south";
+		panel
+			.querySelector("button")
+			?.dispatchEvent(
+				new PointerEvent("pointermove", { bubbles: true, clientX: 30 })
+			);
+		await Promise.resolve();
+		panel.dataset.replayLabel = "east";
+		panel.querySelector("video")?.dispatchEvent(new Event("play"));
+		panel.dataset.replayLabel = "north";
+		panel.querySelector("button")?.dispatchEvent(new Event("scroll"));
+		window.checkoutRecorder.stop();
+		window.activityRecorder.stop();
+		return { events: window.checkoutEvents, live: window.timeline };
+	});
+	const saved = [
+		...extractTimeline(events, {
+			recordMovement: true,
+			includeContext: true,
+		}),
+	];
+	for (const trace of [live, saved]) {
+		expect(
+			trace.flatMap((e) =>
+				e.kind === "move" || e.kind === "play" || e.kind === "scroll"
+					? [[e.kind, e.target?.context]]
+					: []
+			)
+		).toEqual([
+			["move", "north"],
+			["move", "north"],
+			["move", "south"],
+			["play", "east"],
+			["scroll", "north"],
+		]);
+	}
+});
+
+test("a collapsed disclosure shows summary updates but hides previous results until opened", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(async () => {
+		const panel = document.body.appendChild(document.createElement("details"));
+		const summary = panel.appendChild(document.createElement("summary"));
+		const current = summary.appendChild(document.createElement("span"));
+		current.role = "status";
+		const old = panel
+			.appendChild(document.createElement("div"))
+			.appendChild(document.createElement("p"));
+		old.role = "alert";
+		const saved: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => saved.push(e) });
+		current.dataset.replayLabel = "pending";
+		old.dataset.replayLabel = "failed";
+		await Promise.resolve();
+		old.dataset.replayLabel = "outdated";
+		await Promise.resolve();
+		panel.open = true;
+		await Promise.resolve();
+		panel.open = false;
+		current.dataset.replayLabel = "ready";
+		old.dataset.replayLabel = "replaced";
+		recorder.stop();
+		return saved;
+	});
+	const trace = [...extractTimeline(events, { includeNotices: true })];
+	expect(
+		trace.flatMap((e) =>
+			e.kind === "changes" ? (e.notices?.map((n) => n.label) ?? []) : []
+		)
+	).toEqual(["pending", "outdated", "ready"]);
 });
 
 test("the timeline follows the dialogs a user opens while other decisions preload", async ({

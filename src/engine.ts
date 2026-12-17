@@ -3,6 +3,8 @@ import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
 	EVENT_META,
+	MOUSE_TOUCH_START,
+	POINTER_TOUCH,
 	SOURCE_DRAG,
 	SOURCE_MOUSE_INTERACTION,
 	SOURCE_MUTATION,
@@ -13,6 +15,8 @@ import {
 import {
 	pointerInterval,
 	scrollInterval,
+	type IncrementalData,
+	type Point,
 	type ReplayEvent,
 	type Viewport,
 } from "./events";
@@ -43,7 +47,16 @@ export function createPlaybackEngine(
 		width: window.innerWidth,
 	};
 	let viewport = initialViewport;
-	const snapshots: { at: number; index: number; viewport: Viewport }[] = [];
+	const snapshots: {
+		at: number;
+		index: number;
+		viewport: Viewport;
+		marker?: Point;
+	}[] = [];
+	let href: string | undefined;
+	let marker: Point | undefined;
+	let markerTime = 0;
+	let hasFrames = false;
 	const interactions: ReplayEvent[] = [];
 	let skipInactive = options.skipInactive;
 	let duration = 0;
@@ -66,6 +79,28 @@ export function createPlaybackEngine(
 		return event.timestamp - start;
 	}
 
+	function rememberCursor(data: IncrementalData, at: number) {
+		if (hasFrames || at < markerTime) {
+			return;
+		}
+		if (data.source === SOURCE_MOUSE_INTERACTION) {
+			const { pointerType, type, x, y } = data;
+			if (pointerType === POINTER_TOUCH || type >= MOUSE_TOUCH_START) {
+				marker = undefined;
+			} else if (x !== undefined && y !== undefined) {
+				marker = { x, y };
+			} else {
+				return;
+			}
+		} else if (isMovement(data)) {
+			marker =
+				data.source === SOURCE_TOUCH_MOVE ? undefined : data.positions[0];
+		} else {
+			return;
+		}
+		markerTime = at;
+	}
+
 	let earliestDelayed = Infinity;
 	function indexEvent(event: ReplayEvent, earliestTime = duration) {
 		const at = Math.max(earliestTime, time(event));
@@ -83,19 +118,36 @@ export function createPlaybackEngine(
 		if (event.type === EVENT_FULL_SNAPSHOT) {
 			interactions.push(timed);
 			snapshotTime = duration;
-			snapshots.push({ at: duration, index, viewport });
+			snapshots.push({ at: duration, index, viewport, marker });
+			hasFrames = false;
 		} else if (event.type === EVENT_META) {
 			interactions.push(timed);
+			if (
+				event.data.href !== href ||
+				event.data.width !== viewport.width ||
+				event.data.height !== viewport.height
+			) {
+				marker = undefined;
+				markerTime = at;
+			}
+			href = event.data.href;
 			viewport = event.data;
 		} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
-			const { source } = event.data;
+			const { data } = event;
+			const { source } = data;
 			if (source === SOURCE_VIEWPORT_RESIZE) {
-				viewport = event.data;
+				viewport = data;
+				marker = undefined;
+				markerTime = at;
+			} else if (source === SOURCE_MUTATION && data.isAttachIframe) {
+				hasFrames = true;
+				marker = undefined;
 			}
 			if (
 				(source > SOURCE_MUTATION && source <= SOURCE_TOUCH_MOVE) ||
 				source === SOURCE_DRAG
 			) {
+				rememberCursor(data, at);
 				interactions.push(timed);
 			}
 		}
@@ -128,6 +180,10 @@ export function createPlaybackEngine(
 		indexEvent(event);
 	}
 	function clearIndex() {
+		href = undefined;
+		marker = undefined;
+		markerTime = 0;
+		hasFrames = false;
 		events.length = 0;
 		snapshots.length = 0;
 		interactions.length = 0;
@@ -221,6 +277,11 @@ export function createPlaybackEngine(
 			settledScrolls.clear();
 			pageStart = time(event);
 			pointer = undefined;
+			if (event.type === EVENT_FULL_SNAPSHOT) {
+				const next = upperBound(snapshots, cursor - 1, (item) => item.index);
+				screen.apply(event, snapshots[next - 1]?.marker);
+				return;
+			}
 		} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 			const { data } = event;
 			if (data.source === SOURCE_MOUSE_INTERACTION) {

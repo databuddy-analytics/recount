@@ -368,6 +368,7 @@
           "index": 1,
           "nodeId": 8,
           "offsetMs": 5,
+          "target": { "tag": "button", "label": "reserve", "context": "north" },
           "x": 10,
           "y": 5
         },
@@ -379,12 +380,18 @@
           "removed": 0,
           "text": 0,
           "attributes": 0,
-          "notices": [{ "role": "alert", "label": "quantity-unavailable", "nodeId": 9 }]
+          "notices": [{ "role": "alert", "label": "quantity-unavailable", "nodeId": 9, "context": "north" }]
         }
       ]
     }
   ],
   "malformed": [
+    {
+      "name": "Empty control context",
+      "wire": { "kind": "timeline", "events": [
+        { "kind": "click", "nodeId": 1, "offsetMs": 0, "target": { "tag": "button", "context": "" } }
+      ] }
+    },
     {
       "name": "Notice with page text",
       "wire": {

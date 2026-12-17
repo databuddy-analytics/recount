@@ -30,18 +30,65 @@ export function recordingGuard(
 	};
 }
 
-export function isElement(node: Node): node is Element {
-	return node.nodeType === 1;
+function nodeType(target: { nodeType?: unknown } | null | undefined) {
+	const type = target?.nodeType;
+	if (typeof type === "number") {
+		return type;
+	}
+	if (!target || !("nodeType" in target)) {
+		return;
+	}
+	try {
+		return Reflect.get(Node.prototype, "nodeType", target);
+	} catch {
+		return;
+	}
 }
 
 export function isNode(target: object | null | undefined): target is Node {
-	return (
-		!!target && "nodeType" in target && typeof target.nodeType === "number"
-	);
+	return nodeType(target) !== undefined;
 }
 
-export function isElementTarget(target: object | null | undefined) {
-	return isNode(target) && isElement(target);
+export function isElement(
+	target: object | null | undefined
+): target is Element {
+	return nodeType(target) === 1;
+}
+
+export function localName(element: Element) {
+	const name = element.localName;
+	return typeof name === "string"
+		? name
+		: Reflect.get(Element.prototype, "localName", element);
+}
+
+export function nodeProperty<K extends keyof Node>(
+	node: Node,
+	key: K
+): Node[K] {
+	return Reflect.get(Node.prototype, key, node);
+}
+
+export function inlineStyle(element: Element) {
+	const win = nodeProperty(element, "ownerDocument")?.defaultView;
+	if (win && element instanceof win.HTMLElement) {
+		return Reflect.get(win.HTMLElement.prototype, "style", element);
+	}
+	return win && element instanceof win.SVGElement ? element.style : undefined;
+}
+
+export function scrollPosition(element: Element) {
+	const { scrollLeft: x, scrollTop: y } = element;
+	return {
+		x:
+			typeof x === "number"
+				? x
+				: Reflect.get(window.Element.prototype, "scrollLeft", element),
+		y:
+			typeof y === "number"
+				? y
+				: Reflect.get(window.Element.prototype, "scrollTop", element),
+	};
 }
 
 export function isTag<K extends keyof HTMLElementTagNameMap>(
@@ -49,9 +96,10 @@ export function isTag<K extends keyof HTMLElementTagNameMap>(
 	name: K
 ): node is HTMLElementTagNameMap[K] {
 	return (
-		isElementTarget(node) &&
-		node.localName === name &&
-		node.namespaceURI === "http://www.w3.org/1999/xhtml"
+		isElement(node) &&
+		localName(node) === name &&
+		Reflect.get(Element.prototype, "namespaceURI", node) ===
+			"http://www.w3.org/1999/xhtml"
 	);
 }
 
@@ -69,13 +117,7 @@ export function isShadowRoot(node: Node): node is ShadowRoot {
 	return node.nodeType === 11 && "host" in node;
 }
 export function composedParent(node: Node): Node | null {
-	if (isShadowRoot(node)) {
-		return node.host;
-	}
-	if (isElement(node) && node.localName === "form") {
-		return Reflect.get(Node.prototype, "parentNode", node);
-	}
-	return node.parentNode;
+	return isShadowRoot(node) ? node.host : nodeProperty(node, "parentNode");
 }
 
 export function hasAncestor(node: Node, selector: string): boolean {

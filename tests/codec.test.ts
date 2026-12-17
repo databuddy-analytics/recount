@@ -824,7 +824,13 @@ test("frame navigation drops stale targets and keeps parent labels and notices o
 			id: 1,
 			attributes: { role: "status", "data-replay-label": "stale" },
 			childNodes: [
-				{ type: 2, id: 2, tagName: "iframe", attributes: {}, childNodes: [] },
+				{
+					type: 2,
+					id: 2,
+					tagName: "iframe",
+					attributes: { "data-replay-label": "outer" },
+					childNodes: [],
+				},
 			],
 		}),
 		attach(3, "authorize"),
@@ -835,7 +841,12 @@ test("frame navigation drops stale targets and keeps parent labels and notices o
 		attach(15),
 		click(16),
 	];
-	const trace = [...extractTimeline(events, { includeNotices: true })];
+	const trace = [
+		...extractTimeline(events, { includeNotices: true, includeContext: true }),
+	];
+	expect(trace.some((e) => e.kind === "click" && e.target?.context)).toBe(
+		false
+	);
 	expect(trace.some((e) => e.kind === "changes" && e.notices)).toBe(false);
 	expect(trace.at(-1)).toMatchObject({
 		kind: "click",

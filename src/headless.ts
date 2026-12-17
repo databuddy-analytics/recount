@@ -5,7 +5,7 @@ import {
 	composedParent,
 	hasAncestor,
 	isElement,
-	isElementTarget,
+	localName,
 	isField,
 	isNode,
 	isShadowRoot,
@@ -17,6 +17,7 @@ import { observeActivity } from "./interactions";
 import { cleanReplayUrl } from "./privacy";
 import type { RecordOptions } from "./record";
 import {
+	type ActionTarget,
 	activity,
 	describeTarget,
 	nearestControl,
@@ -35,7 +36,7 @@ export {
 
 export interface HeadlessOptions
 	extends
-		Pick<TimelineOptions, "maskPath" | "recordMovement">,
+		Pick<TimelineOptions, "maskPath" | "recordMovement" | "includeContext">,
 		Pick<
 			RecordOptions,
 			| "active"
@@ -51,31 +52,30 @@ export interface HeadlessOptions
 	recordErrors?: boolean;
 }
 
-function controlFor(node: Node) {
-	return nearestControl(node, composedParent, (current) =>
-		isElement(current)
-			? describeTarget(
-					current.localName,
-					(key) => Element.prototype.getAttribute.call(current, key),
-					() =>
-						Element.prototype.closest
-							.call(current, "label:not([for])")
-							?.getAttribute("data-replay-label")
-				)
-			: undefined
-	);
+function describeElement(current: Node) {
+	return isElement(current)
+		? describeTarget(
+				localName(current),
+				(key) => Element.prototype.getAttribute.call(current, key),
+				() =>
+					Element.prototype.closest
+						.call(current, "label:not([for])")
+						?.getAttribute("data-replay-label")
+			)
+		: undefined;
 }
 
 function observeForms(
 	options: AddEventListenerOptions,
 	idFor: (node: Node) => number | undefined,
+	controlFor: (node: Node) => ActionTarget | undefined,
 	send: (event: Signal) => void
 ) {
 	let editing: number | undefined;
 	const forms = ["input", "change", "blur", "submit", "reset", "invalid"];
 	const watched = new WeakSet<ShadowRoot>();
 	function discover(event: Event) {
-		if (!isElementTarget(event.target) || !event.target.shadowRoot) {
+		if (!isElement(event.target) || !event.target.shadowRoot) {
 			return;
 		}
 		for (const node of event.composedPath()) {
@@ -94,7 +94,7 @@ function observeForms(
 		}
 		const field = path[0];
 		if (
-			!isElementTarget(field) ||
+			!isElement(field) ||
 			Element.prototype.matches.call(field, ".rr-ignore")
 		) {
 			return;
@@ -203,6 +203,14 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 	}
 	let path: string | undefined;
 	const active = recordingGuard(config, () => local.aborted, fail);
+	function controlFor(node: Node) {
+		return nearestControl(
+			node,
+			composedParent,
+			describeElement,
+			config.includeContext
+		);
+	}
 	function idFor(node: Node) {
 		if (
 			!active() ||
@@ -275,7 +283,7 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 				"error",
 				(event) => {
 					const target = event.target;
-					if (isElementTarget(target)) {
+					if (isElement(target)) {
 						if (idFor(target) !== undefined) {
 							send({
 								kind: "error",
@@ -296,7 +304,7 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 			);
 		}
 		if (config.recordInputs !== false) {
-			observeForms(options, idFor, send);
+			observeForms(options, idFor, controlFor, send);
 		}
 		flush = observeActivity(
 			document,

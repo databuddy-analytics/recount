@@ -36,12 +36,14 @@ export interface TimelineOptions {
 	maskPath?: MaskPath;
 	recordMovement?: boolean;
 	includeNotices?: boolean;
+	includeContext?: boolean;
 }
 
 interface Notice {
 	nodeId: number;
 	role: "alert" | "status";
 	label: string;
+	context?: string;
 }
 
 export interface ActionTarget {
@@ -49,6 +51,7 @@ export interface ActionTarget {
 	role?: string;
 	type?: string;
 	label?: string;
+	context?: string;
 	disabled?: boolean;
 	expanded?: boolean;
 	invalid?: boolean;
@@ -134,10 +137,38 @@ export function describeTarget(
 	return target;
 }
 
+function addContext<T>(
+	target: ActionTarget | Notice,
+	node: T,
+	parent: (node: T) => T | null | undefined,
+	describe: (node: T) => ActionTarget | undefined,
+	cache?: Map<T, string | undefined>
+) {
+	const path: T[] | undefined = cache && [];
+	let context: string | undefined;
+	for (let owner = parent(node); owner; owner = parent(owner)) {
+		if (cache?.has(owner)) {
+			context = cache.get(owner);
+			break;
+		}
+		path?.push(owner);
+		const ancestor = describe(owner);
+		if (ancestor?.label && ancestor.tag !== "label") {
+			context = ancestor.label;
+			break;
+		}
+	}
+	path?.forEach((entry) => cache?.set(entry, context));
+	if (context && context !== target.label) {
+		target.context = context;
+	}
+}
+
 export function nearestControl<T>(
 	node: T | null | undefined,
 	parent: (node: T) => T | null | undefined,
-	describe: (node: T) => ActionTarget | undefined
+	describe: (node: T) => ActionTarget | undefined,
+	includeContext?: boolean
 ) {
 	let fallback: ActionTarget | undefined;
 	for (let current = node; current; current = parent(current)) {
@@ -146,6 +177,9 @@ export function nearestControl<T>(
 			continue;
 		}
 		if (target.role || target.label || controls.has(target.tag)) {
+			if (includeContext) {
+				addContext(target, current, parent, describe);
+			}
 			return target;
 		}
 		fallback ??= target;
@@ -295,15 +329,22 @@ function wrappingLabel(entry: Entry) {
 	return;
 }
 
-function hidesNotices({ name, attrs }: Entry) {
+function hidesNotices({ name, attrs, parent }: Entry) {
 	return (
 		attrs?.hidden != null ||
 		attrs?.["aria-hidden"] === "true" ||
-		(name === "dialog" && attrs?.open == null)
+		(name === "dialog" && attrs?.open == null) ||
+		(parent?.name === "details" &&
+			parent.attrs?.open == null &&
+			name !== "summary")
 	);
 }
 
-function targetIndex(includeNotices?: boolean) {
+function parentOf(entry: Entry) {
+	return entry.name ? entry.parent : undefined;
+}
+
+function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 	const nodes = new Map<number, Entry>();
 	const pending = includeNotices
 		? { changed: new Set<number>(), revealed: new Set<number>() }
@@ -343,6 +384,16 @@ function targetIndex(includeNotices?: boolean) {
 				node.blocked = value != null;
 			} else if (name === "class") {
 				node.blockClass = typeof value === "string" && BLOCK_CLASS.test(value);
+			} else if (pending && name === "open" && node.name === "details") {
+				node.attrs ??= {};
+				if (live && value != null && node.attrs.open == null) {
+					node.children?.forEach((child) => {
+						if (nodes.get(child)?.name !== "summary") {
+							pending.revealed.add(child);
+						}
+					});
+				}
+				node.attrs.open = value;
 			} else if (
 				pending &&
 				(name === "hidden" ||
@@ -457,7 +508,7 @@ function targetIndex(includeNotices?: boolean) {
 		const start = nodes.get(id);
 		return blocked(start)
 			? null
-			: nearestControl(start, (entry) => entry.parent, describe);
+			: nearestControl(start, parentOf, describe, includeContext);
 	}
 	function notices() {
 		if (!pending) {
@@ -474,6 +525,9 @@ function targetIndex(includeNotices?: boolean) {
 		}
 		const result: Notice[] = [];
 		const visibility = new Map<Entry, boolean>();
+		const contexts = includeContext
+			? new Map<Entry, string | undefined>()
+			: undefined;
 		for (const nodeId of changed) {
 			const node = nodes.get(nodeId);
 			const role = node?.attrs?.role;
@@ -482,10 +536,15 @@ function targetIndex(includeNotices?: boolean) {
 				(role === "alert" || role === "status") &&
 				typeof label === "string" &&
 				label &&
-				node?.name !== "option" &&
+				node &&
+				node.name !== "option" &&
 				!blocked(node, visibility)
 			) {
-				result.push({ nodeId, role, label });
+				const notice: Notice = { nodeId, role, label };
+				if (contexts) {
+					addContext(notice, node, parentOf, describe, contexts);
+				}
+				result.push(notice);
 			}
 		}
 		changed.clear();
@@ -499,7 +558,7 @@ export function* extractTimeline(
 	options: TimelineOptions = {}
 ): Generator<TimelineEvent & { index: number }> {
 	const clock = replayClock();
-	let targets = targetIndex(options.includeNotices);
+	let targets = targetIndex(options);
 	let index = -1;
 	for (const event of events) {
 		index++;
@@ -517,7 +576,7 @@ export function* extractTimeline(
 			continue;
 		}
 		if (event.type === EVENT_FULL_SNAPSHOT) {
-			targets = targetIndex(options.includeNotices);
+			targets = targetIndex(options);
 			targets.add(event.data.node);
 			yield { index, offsetMs, kind: "snapshot" };
 			continue;

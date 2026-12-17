@@ -6,6 +6,7 @@ import {
 	isNode,
 	isTag,
 	observeSetter,
+	scrollPosition,
 } from "./observers";
 import {
 	MEDIA_PAUSE,
@@ -346,18 +347,15 @@ function observePointer(
 		}
 		return isNode(target) ? target : null;
 	};
+	function sendPoint({ x, y, id, source, target, trusted }: PointerSample) {
+		send({ source, positions: [{ id, x, y, timeOffset: 0 }] }, target, trusted);
+	}
 	const movement =
 		motion ??
 		sampleMotion(options.signal, (sample) => {
-			if (idFor(sample.target) !== sample.id) {
-				return;
+			if (idFor(sample.target) === sample.id) {
+				sendPoint(sample);
 			}
-			const { x, y, id, source } = sample;
-			send(
-				{ source, positions: [{ id, x, y, timeOffset: 0 }] },
-				sample.target,
-				sample.trusted
-			);
 		});
 	for (const [name, action] of Object.entries(interactions)) {
 		doc.addEventListener(
@@ -410,7 +408,7 @@ function observePointer(
 		if (!target) {
 			return;
 		}
-		const id = idFor(target);
+		const id = idFor(target, true);
 		if (id === undefined || id < 0) {
 			return;
 		}
@@ -420,7 +418,7 @@ function observePointer(
 					? SOURCE_TOUCH_MOVE
 					: SOURCE_MOUSE_MOVE
 				: SOURCE_DRAG;
-		movement.add({
+		const sample: PointerSample = {
 			target,
 			id,
 			source,
@@ -428,7 +426,12 @@ function observePointer(
 			y: event.clientY,
 			trusted: event.isTrusted,
 			at: Date.now(),
-		});
+		};
+		if (options.signal.aborted) {
+			sendPoint(sample);
+		} else {
+			movement.add(sample);
+		}
 	};
 	if (recordMovement) {
 		doc.addEventListener("pointermove", move, options);
@@ -504,7 +507,10 @@ export function observeInteractions(
 		config.recordInputs === false
 			? []
 			: [observeInputs(root, capture, config.recordInputs === "change")];
-	return observeActivity(root, capture, config, drains);
+	return {
+		drain: observeActivity(root, capture, config, drains),
+		flushMotion: capture.motion?.flush,
+	};
 }
 
 export function observeActivity(
@@ -528,7 +534,7 @@ export function observeActivity(
 		const pending = new Set<Node>();
 		const scroll = sampleChanges(scrollInterval, signal, () => {
 			for (const target of pending) {
-				const id = idFor(target);
+				const id = idFor(target, true);
 				if (id === undefined || id < 0) {
 					continue;
 				}
@@ -547,8 +553,7 @@ export function observeActivity(
 						{
 							source: SOURCE_SCROLL,
 							id,
-							x: target.scrollLeft,
-							y: target.scrollTop,
+							...scrollPosition(target),
 						},
 						target
 					);
@@ -577,7 +582,7 @@ export function observeActivity(
 					if (!isTag(target, "video") && !isTag(target, "audio")) {
 						return;
 					}
-					const id = idFor(target);
+					const id = idFor(target, true);
 					if (id !== undefined && id >= 0) {
 						const { currentTime, volume, muted, loop, playbackRate } = target;
 						send(
