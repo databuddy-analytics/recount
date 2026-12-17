@@ -1194,7 +1194,7 @@ test("snapshots preserve form masking, shadow text and independent style changes
 			throw new Error("Missing checkout");
 		}
 		main.innerHTML =
-			'<textarea>private-note</textarea><select><option>Small</option><option selected>Large</option></select><video></video><div style="color:red;--old:1"></div><div style="padding:3px"></div><article></article><iframe></iframe>';
+			'<textarea>private-note</textarea><select><option>Small</option><option selected>Large</option></select><video></video><div style="color:red;--old:1"></div><div style="padding:3px"></div><article __proto__="card" constructor="item">Subtotal</article><iframe></iframe>';
 		const [a, b] = main.querySelectorAll("div");
 		const shadow = main
 			.querySelector("article")
@@ -1203,7 +1203,7 @@ test("snapshots preserve form masking, shadow text and independent style changes
 			throw new Error("Missing widgets");
 		}
 		shadow.innerHTML =
-			"<span>In stock</span><span contenteditable>private-name</span>";
+			"<slot></slot><span>In stock</span><span contenteditable>private-name</span>";
 		b.setAttribute(
 			"style",
 			String.raw`--icon: u\72 l("/icon\"mark?private-token");padding:3px`
@@ -1230,6 +1230,11 @@ test("snapshots preserve form masking, shadow text and independent style changes
 			throw new Error("Missing replayed widgets");
 		}
 		const snapshot = {
+			light: doc?.querySelector("article")?.textContent,
+			prototype: doc?.querySelector("article")?.getAttribute("__proto__"),
+			constructorName: doc
+				?.querySelector("article")
+				?.getAttribute("constructor"),
 			textarea: doc?.querySelector("textarea")?.value,
 			choice: doc?.querySelector("select")?.selectedIndex,
 			muted: doc?.querySelector("video")?.muted,
@@ -1249,6 +1254,9 @@ test("snapshots preserve form masking, shadow text and independent style changes
 		return snapshot;
 	});
 	expect(result).toEqual({
+		light: "Subtotal",
+		prototype: "card",
+		constructorName: "item",
 		textarea: "************",
 		choice: -1,
 		muted: true,
@@ -2585,6 +2593,58 @@ test("abort discards pending stylesheet edits and adoptions", async ({
 		return events.length - count;
 	});
 	expect(afterAbort).toBe(0);
+});
+
+test("stylesheet reads settle across snapshots and concurrent recorders", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const host = document.body.appendChild(document.createElement("div"));
+		const root = host.attachShadow({ mode: "open" });
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync("span { color: red }");
+		root.adoptedStyleSheets = [sheet];
+		const controller = new AbortController();
+		const enqueue = window.queueMicrotask;
+		let queued = 0;
+		window.queueMicrotask = (task) => {
+			queued++;
+			enqueue(task);
+		};
+		try {
+			const events: ReplayEvent[] = [];
+			const start = () =>
+				window.replayApp.record({
+					emit: (event) => events.push(event),
+					signal: controller.signal,
+				});
+			const adoptions = () =>
+				events.filter((e) => e.type === 3 && e.data.source === 15).length;
+			const recorder = start();
+			recorder.snapshot();
+			recorder.stop();
+			const initial = queued;
+			const captured = adoptions();
+			start();
+			start();
+			const before = adoptions();
+			document.adoptedStyleSheets.push(sheet);
+			await Promise.resolve();
+			const afterEdit = queued;
+			await Promise.resolve();
+			return {
+				initial,
+				captured,
+				edits: adoptions() - before,
+				idle: queued - afterEdit,
+			};
+		} finally {
+			controller.abort();
+			window.queueMicrotask = enqueue;
+		}
+	});
+	expect(result).toEqual({ initial: 0, captured: 2, edits: 2, idle: 0 });
 });
 
 test("in-place stylesheet edits apply to both roots and release the browser hooks", async ({

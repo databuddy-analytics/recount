@@ -241,6 +241,7 @@ function observeStyles(
 		}
 		const proto: object =
 			root === doc ? win.Document.prototype : Object.getPrototypeOf(root);
+		const list = root.adoptedStyleSheets;
 		const group = hooks.get(proto) ?? observeAdoptions(proto);
 		group.roots.set(root, root);
 		onAbort(local, () => {
@@ -252,7 +253,7 @@ function observeStyles(
 				hooks.delete(proto);
 			}
 		});
-		adopt(root);
+		adopt(root, list);
 		const loaded = ({ target }: Event) => {
 			if (
 				isTag(target, "link") ||

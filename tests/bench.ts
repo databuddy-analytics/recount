@@ -145,6 +145,52 @@ async function startup(page: Page, rows: number) {
 	);
 }
 
+async function snapshotHeap(page: Page, recorder: "rrweb" | "recount") {
+	const count = 32;
+	const snapshots = await page.evaluateHandle(
+		({ recorder, count, fullSnapshot }) => {
+			const held: SerializedNode[] = [];
+			const emit = (event: ReplayEvent) => {
+				if (event.type === fullSnapshot) held.push(event.data.node);
+			};
+			for (let i = 0; i <= count; i++) {
+				const stop =
+					recorder === "recount"
+						? window.recount({ emit, maskText: false }).stop
+						: window.rrweb({ emit, maskAllInputs: true });
+				if (!stop) throw new Error(`${recorder} did not start`);
+				stop();
+			}
+			// rrweb's mirror keeps the last snapshot alive after stop().
+			held.pop();
+			if (held.length !== count || new Set(held).size !== count) {
+				throw new Error(
+					`${recorder} did not return ${count} distinct snapshots`
+				);
+			}
+			return held;
+		},
+		{ recorder, count, fullSnapshot: EventType.FullSnapshot }
+	);
+	const session = await page.context().newCDPSession(page);
+	async function heap() {
+		await session.send("HeapProfiler.collectGarbage");
+		return (await session.send("Runtime.getHeapUsage")).usedSize;
+	}
+	try {
+		const retained = await heap();
+		await snapshots.evaluate((held) => {
+			held.length = 0;
+		});
+		const bytes = retained - (await heap());
+		ok(bytes > 0, `Could not measure the ${recorder} snapshots`);
+		return Math.round(bytes / count);
+	} finally {
+		await snapshots.dispose();
+		await session.detach();
+	}
+}
+
 function percentiles(samples: number[]) {
 	samples.sort((a, b) => a - b);
 	const at = (p: number) => {
@@ -836,6 +882,17 @@ try {
 	for (const rows of [100, 1000, 5000]) {
 		console.log(`Startup in ms · ${rows} rows · baseline is rrweb`);
 		compareTimes(await startup(page, rows));
+		if (rows === 1000) {
+			console.log(
+				"Retained JS heap per full snapshot · 1,000 products · bytes"
+			);
+			console.table({
+				snapshot: compare(
+					await snapshotHeap(page, "rrweb"),
+					await snapshotHeap(page, "recount")
+				),
+			});
+		}
 	}
 	await maskedPrices(page, "data");
 	const directory = process.argv[2];

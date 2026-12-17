@@ -13,20 +13,20 @@ npm install @databuddy/replay
 | `/headless` → `recordHeadless` | Live actions, form validation and errors | 12,179 B | 5,062 B |
 | `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 9,582 B | 4,017 B |
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,103 B | 626 B |
-| `/record` → `record` | Snapshots, DOM changes and interactions | 31,469 B | 12,539 B |
-| `/dom` → `recordDOM` | Snapshots and DOM changes only | 18,702 B | 7,847 B |
+| `/record` → `record` | Snapshots, DOM changes and interactions | 31,388 B | 12,541 B |
+| `/dom` → `recordDOM` | Snapshots and DOM changes only | 18,592 B | 7,829 B |
 | `/player` → `createPlayer` | Sandboxed playback and seeking | 20,922 B | 8,637 B |
 
 ## Benchmarks
 
-Against rrweb 2.4.0, Recount used **57.6% less recorder JavaScript**, started **3.00× faster** on 1,000 products and finished eight seeks across edits **10.18× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
+On a page with 1,000 products, Recount started **3.22× faster** than rrweb 2.4.0 and used **67.3% less JavaScript heap per snapshot**. Its recorder was **57.7% smaller** before compression. Recount completed eight seeks across edits on the same recording **11.00× faster**. Recount covers a [narrower set of playback features](#playback-limits).
 
 ### Browser JavaScript
 
 ```text
                                      Minified        Gzip
-Recorder · 57.6% fewer bytes · 2.36×
-Recount  ██▊                         31,469 B    12,539 B
+Recorder · 57.7% fewer bytes · 2.36×
+Recount  ██▊                         31,388 B    12,541 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
 Player · 92.5% fewer bytes · 13.39×
@@ -40,9 +40,21 @@ Time for `record()` to return with a full snapshot and observers installed. The 
 
 | Products | rrweb median | Recount median | Speedup | rrweb p95 | Recount p95 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 0.605 ms | 0.265 ms | **2.28×** | 0.695 ms | 0.340 ms |
-| 1,000 | 6.040 ms | 2.015 ms | **3.00×** | 7.935 ms | 2.395 ms |
-| 5,000 | 33.635 ms | 11.050 ms | **3.04×** | 38.120 ms | 14.430 ms |
+| 100 | 0.610 ms | 0.250 ms | **2.44×** | 0.690 ms | 0.320 ms |
+| 1,000 | 5.940 ms | 1.845 ms | **3.22×** | 7.430 ms | 2.215 ms |
+| 5,000 | 33.655 ms | 10.080 ms | **3.34×** | 37.505 ms | 13.800 ms |
+
+### Snapshot memory
+
+On the same 1,000-product page, Recount used **67.3% less** JavaScript heap per snapshot. When an element has one text child, Recount creates a one-item array for it. Attribute maps share a frozen, empty prototype. Each element keeps its own values.
+
+```text
+Retained heap per snapshot in Chromium
+Recount  ████████                      397,907 B
+rrweb    ████████████████████████    1,218,689 B
+```
+
+We took 33 snapshots with each recorder and excluded the last one because rrweb keeps a reference to it after recording stops. We measured the JavaScript heap before and after releasing the other 32 trees, with garbage collection before each reading. The difference divided by 32 measures memory retained per tree. It excludes the page, temporary allocations and encoded files.
 
 ### Updating 1,000 products
 
@@ -50,10 +62,10 @@ We changed 900 prices and 900 stock flags and replaced 100 rows in 100 batches. 
 
 | Page measures size | No recorder | rrweb | Recount | Speedup vs rrweb |
 | --- | ---: | ---: | ---: | ---: |
-| Once at the end | 2.865 ms | 6.710 ms | 5.935 ms | **1.13×** |
-| After each batch | 13.790 ms | 17.710 ms | 17.010 ms | **1.04×** |
+| Once at the end | 2.720 ms | 6.405 ms | 5.615 ms | **1.14×** |
+| After each batch | 13.975 ms | 17.930 ms | 17.145 ms | **1.05×** |
 
-With one layout at the end, Recount saved 0.775 ms at the median. The 95th percentile was 7.540 ms for rrweb and 6.530 ms for Recount. With layout after every batch, p95 was 21.165 ms for rrweb and 20.355 ms for Recount. Small differences in these timings can change between runs.
+With one layout at the end, Recount saved 0.790 ms at the median. The 95th percentile was 7.145 ms for rrweb and 6.115 ms for Recount. With layout after every batch, p95 was 20.220 ms for rrweb and 18.355 ms for Recount. Small differences in these timings can change between runs.
 
 ### Masked price updates
 
@@ -61,10 +73,10 @@ We raised 100 prices by one cent 60 times. Only 30 crossed $100 and needed anoth
 
 | Page writes to | Recorder | Edits | Raw JSON | Gzip |
 | --- | --- | ---: | ---: | ---: |
-| `text.data` | rrweb | 6,000 | 187,059 B | 4,012 B |
-| `text.data` | Recount | 30 | 15,643 B | 1,050 B |
-| `span.textContent` | rrweb | 6,000 | 668,206 B | 45,798 B |
-| `span.textContent` | Recount | 30 | 15,643 B | 1,065 B |
+| `text.data` | rrweb | 6,000 | 187,059 B | 4,001 B |
+| `text.data` | Recount | 30 | 15,643 B | 1,054 B |
+| `span.textContent` | rrweb | 6,000 | 668,206 B | 45,804 B |
+| `span.textContent` | Recount | 30 | 15,643 B | 1,067 B |
 
 Changing `text.data` edits a text node. Setting `span.textContent` replaces it. When one text node replaces another in the same spot, Recount can store just the new text. It skips the edit if the masked text looks identical.
 
@@ -76,12 +88,12 @@ We jumped forward and backward eight times on a page with 1,000 products. Both p
 
 | Eight seeks | rrweb | Recount | Speedup |
 | --- | ---: | ---: | ---: |
-| Across edits, median | 123.290 ms | 12.110 ms | **10.18×** |
-| Across edits, p95 | 136.010 ms | 18.530 ms | **7.34×** |
-| Pointer and scroll, median | 57.155 ms | 1.145 ms | **49.92×** |
-| Pointer and scroll, p95 | 81.580 ms | 1.590 ms | **51.31×** |
+| Across edits, median | 122.410 ms | 11.130 ms | **11.00×** |
+| Across edits, p95 | 133.185 ms | 18.390 ms | **7.24×** |
+| Pointer and scroll, median | 59.005 ms | 1.185 ms | **49.79×** |
+| Pointer and scroll, p95 | 72.395 ms | 1.625 ms | **44.55×** |
 
-**Across edits.** We spaced the 100 update batches in the rrweb recording 50 ms apart. The timer covers synchronous work in the seek calls. Across the three runs, Recount was 10.18× to 10.50× faster.
+**Across edits.** We spaced the 100 update batches in the rrweb recording 50 ms apart. The timer covers synchronous work in the seek calls. Across the three runs, Recount was 10.90× to 11.11× faster.
 
 **Pointer and scroll.** We kept the opening snapshot and scripted 100 pointer positions and 50 scrolls. Each seek includes a layout read. We checked the cursor coordinates, scroll position, button under the cursor and its hover color before timing. Recount reuses the page when it can find earlier samples for everything that moved. A rewind across a page edit or past a missing sample rebuilds from the snapshot. Neither test times painting.
 
@@ -91,14 +103,14 @@ Both recorders ran the same six [rrweb 2.4.0 benchmark pages](https://github.com
 
 | Page change | rrweb | Recount | Speedup |
 | --- | ---: | ---: | ---: |
-| Move a list of 10,000 items | 58.9 ms | 30.5 ms | **1.93×** |
-| Add, remove and re-add 10,000 nodes | 47.0 ms | 27.3 ms | **1.72×** |
-| Change 10,000 classes | 11.0 ms | 6.7 ms | **1.64×** |
-| Build 100 trees, 257 levels deep | 150.9 ms | 80.1 ms | **1.88×** |
-| Nest 1,000 elements one by one | 14.4 ms | 9.1 ms | **1.58×** |
-| Insert 1,000 branches of 10 nodes | 32.7 ms | 18.7 ms | **1.75×** |
+| Move a list of 10,000 items | 57.2 ms | 30.1 ms | **1.90×** |
+| Add, remove and re-add 10,000 nodes | 48.8 ms | 26.1 ms | **1.87×** |
+| Change 10,000 classes | 11.3 ms | 6.2 ms | **1.82×** |
+| Build 100 trees, 257 levels deep | 149.6 ms | 80.0 ms | **1.87×** |
+| Nest 1,000 elements one by one | 15.0 ms | 9.2 ms | **1.63×** |
+| Insert 1,000 branches of 10 nodes | 31.6 ms | 18.9 ms | **1.67×** |
 
-Recount finished all six workloads faster in each of the three runs. Across those 18 comparisons, rrweb took 1.19× to 1.93× as long.
+Recount finished all six workloads faster in each of the three runs. Across those 18 comparisons, rrweb took 1.61× to 1.93× as long.
 
 ### Checkout forms
 
@@ -111,19 +123,19 @@ Each recorder captured the same 1,000 products and 100 update batches. The first
 | Compression | rrweb JSON | Recount JSON | Recount packed | Compress | Decompress |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | None | 578,823 B | 555,052 B | 139,677 B | — | — |
-| Gzip | 44,911 B | 42,199 B | 6,540 B | 0.185 ms | 0.050 ms |
-| Raw DEFLATE | 44,893 B | 42,181 B | 6,522 B | 0.174 ms | 0.034 ms |
-| Brotli 4 | 31,638 B | 28,896 B | 4,001 B | 0.167 ms | 0.048 ms |
-| Brotli 10 | 17,906 B | 16,138 B | 2,830 B | 35.821 ms | 0.059 ms |
-| Brotli 11 | 18,741 B | 17,001 B | 3,018 B | 152.806 ms | 0.058 ms |
-| Zstandard 1 | 20,834 B | 18,885 B | 4,005 B | 0.052 ms | 0.036 ms |
-| Zstandard 3 | 25,783 B | 22,809 B | 4,246 B | 0.049 ms | 0.033 ms |
+| Gzip | 44,909 B | 42,196 B | 6,541 B | 0.185 ms | 0.053 ms |
+| Raw DEFLATE | 44,891 B | 42,178 B | 6,523 B | 0.173 ms | 0.036 ms |
+| Brotli 4 | 31,634 B | 28,914 B | 4,019 B | 0.168 ms | 0.048 ms |
+| Brotli 10 | 17,902 B | 16,036 B | 2,974 B | 36.065 ms | 0.058 ms |
+| Brotli 11 | 18,702 B | 16,942 B | 3,023 B | 150.406 ms | 0.057 ms |
+| Zstandard 1 | 20,832 B | 18,882 B | 4,004 B | 0.053 ms | 0.036 ms |
+| Zstandard 3 | 25,638 B | 22,793 B | 4,242 B | 0.049 ms | 0.033 ms |
 
 Packing removed **74.8%** of Recount’s JSON bytes in this catalog. With gzip, the packed file was **85.4% smaller** than gzipped rrweb JSON. Repeated product rows compress particularly well. These figures apply to one synthetic recording and exclude rrweb’s optional packer.
 
-Compression times cover only the packed bytes. Packing took 0.517 ms and unpacking took 0.615 ms. Reading the decoded events with `extractTimeline` took 0.371 ms in Bun without a browser.
+Compression times cover only the packed bytes. Packing took 0.549 ms and unpacking took 0.601 ms. Reading the decoded events with `extractTimeline` took 0.359 ms in Bun without a browser.
 
-Use `writeReplayFile` for portable gzip. For server storage, Brotli 10 produced the smallest catalog. Zstandard 1 compressed it in 0.052 ms and used 1,175 B more. A storage service can compress the UTF-8 output of `encodeReplay` separately. Save the compression method with the batch and decompress before calling `decodeReplay`.
+Use `writeReplayFile` for portable gzip. For server storage, Brotli 10 produced the smallest catalog. Zstandard 1 compressed it in 0.053 ms and used 1,030 B more. A storage service can compress the UTF-8 output of `encodeReplay` separately. Save the compression method with the batch and decompress before calling `decodeReplay`.
 
 ### File encoding
 

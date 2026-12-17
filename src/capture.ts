@@ -60,6 +60,7 @@ interface WatchedRoot {
 	interactions?: ReturnType<typeof observeInteractions>;
 }
 
+const ATTRIBUTE_PROTOTYPE: object = Object.freeze(Object.create(null));
 const PRIVATE_TAGS = ["textarea", "title"];
 const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
 const PRIVATE = `${PRIVATE_TAGS.join(",")},${EDITABLE},.rr-mask`;
@@ -126,23 +127,21 @@ function dialogMode(node: Element) {
 
 function styleChange(
 	target: Element,
-	previous: string | null,
+	previous: string,
 	before: CSSStyleDeclaration
-): StyleChange | string | null {
+): StyleChange | undefined {
 	const after = inlineStyle(target);
 	if (!after) {
-		return Element.prototype.getAttribute.call(target, "style");
+		return;
 	}
-	before.cssText = previous ?? "";
+	before.cssText = previous;
 	const changes: StyleChange = {};
-	for (let i = 0; i < before.length; i++) {
-		const name = before.item(i);
+	for (const name of before) {
 		if (!after.getPropertyValue(name)) {
 			changes[name] = false;
 		}
 	}
-	for (let i = 0; i < after.length; i++) {
-		const name = after.item(i);
+	for (const name of after) {
 		const value = after.getPropertyValue(name);
 		const priority = after.getPropertyPriority(name);
 		if (
@@ -455,7 +454,7 @@ function observeDocument(
 	function serializeText(
 		node: Node,
 		policy: Policy,
-		parent = node.parentElement?.localName
+		parent: string | undefined
 	) {
 		const value = node.nodeValue ?? "";
 		if (config.recordInputs === false && parent === "textarea") {
@@ -483,6 +482,22 @@ function observeDocument(
 		}
 		return policy === "visible" ? value : maskText(value);
 	}
+	function textNode(
+		node: Node,
+		policy: Policy,
+		ids: NodeIds,
+		parent: string | undefined
+	): SerializedNode {
+		const text: SerializedNode = {
+			type: NODE_TEXT,
+			textContent: serializeText(node, policy, parent),
+			id: assignId(node, ids),
+		};
+		if (parent === "style") {
+			text.isStyle = true;
+		}
+		return text;
+	}
 	function serializeNode(
 		node: Node,
 		policy: Policy,
@@ -491,16 +506,7 @@ function observeDocument(
 	): SerializedNode | undefined {
 		const type = node.nodeType;
 		if (type === 3) {
-			const parent = node.parentElement?.localName;
-			const text: SerializedNode = {
-				type: NODE_TEXT,
-				textContent: serializeText(node, policy, parent),
-				id: assignId(node, ids),
-			};
-			if (parent === "style") {
-				text.isStyle = true;
-			}
-			return text;
+			return textNode(node, policy, ids, node.parentElement?.localName);
 		}
 		if (type === 10) {
 			return {
@@ -540,7 +546,7 @@ function observeDocument(
 		}
 		const id = assignId(node, ids);
 		const hasAttributes = elementMethods.hasAttributes.call(node);
-		const attrs: Attributes = hasAttributes ? Object.create(null) : {};
+		const attrs: Attributes = Object.create(ATTRIBUTE_PROTOTYPE);
 		const result: SerializedNode = {
 			type: NODE_ELEMENT,
 			tagName,
@@ -552,10 +558,7 @@ function observeDocument(
 			(hasAttributes || tagName === "iframe") &&
 			elementMethods.matches.call(node, blocked)
 		) {
-			const rect =
-				typeof node.getBoundingClientRect === "function"
-					? node.getBoundingClientRect()
-					: elementMethods.getBoundingClientRect.call(node);
+			const rect = elementMethods.getBoundingClientRect.call(node);
 			attrs.rr_width = `${rect.width}px`;
 			attrs.rr_height = `${rect.height}px`;
 			return result;
@@ -674,7 +677,11 @@ function observeDocument(
 				childPolicy = "visible";
 			}
 		}
-		serializeChildren(first, childPolicy, ids, result.childNodes, inserted);
+		if (first?.nodeType === 3 && !first.nextSibling) {
+			result.childNodes = [textNode(first, childPolicy, ids, tagName)];
+		} else {
+			serializeChildren(first, childPolicy, ids, result.childNodes, inserted);
+		}
 		if (root) {
 			result.isShadowHost = true;
 			if (roots.has(root)) {
@@ -770,7 +777,7 @@ function observeDocument(
 						? "xlink:href"
 						: name;
 				const attrs: Record<string, string | null> =
-					changed.get(target) ?? Object.create(null);
+					changed.get(target) ?? Object.create(ATTRIBUTE_PROTOTYPE);
 				if (!(key in attrs)) {
 					attrs[key] = record.oldValue;
 					changed.set(target, attrs);
@@ -815,7 +822,7 @@ function observeDocument(
 				return;
 			}
 			const added = inChangedSubtree(target);
-			let change: AttributeMutation | undefined;
+			let patch: AttributeMutation["attributes"] | undefined;
 			for (const key of Object.keys(attributes)) {
 				const value = elementMethods.getAttribute.call(target, key);
 				const old = attributes[key] ?? null;
@@ -830,7 +837,7 @@ function observeDocument(
 					Reflect.deleteProperty(attributes, key);
 					continue;
 				}
-				if (!change) {
+				if (!patch) {
 					const parent = composedParent(target);
 					if (
 						parent && parent === visibleParent
@@ -840,26 +847,26 @@ function observeDocument(
 						continue;
 					}
 					visibleParent = parent;
-					change = { id, attributes };
-					data.attributes.push(change);
+					patch = attributes;
+					data.attributes.push({ id, attributes });
 				}
 				if (key === "data-replay-label") {
 					(relabeled ??= new Set()).add(target);
 				}
 				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
-					(attributeTargets ??= new Map()).set(change.id, target);
+					(attributeTargets ??= new Map()).set(id, target);
 				}
 				if (key === "style" && value !== null && old !== null) {
 					previousStyle ??= doc.createElement("div").style;
-					change.attributes.style = styleChange(target, old, previousStyle);
+					patch.style = styleChange(target, old, previousStyle) ?? value;
 				} else {
-					change.attributes[key] = value;
+					patch[key] = value;
 					if (
 						key === "open" &&
 						value !== null &&
 						target.localName === "dialog"
 					) {
-						change.attributes.rr_open_mode = dialogMode(target);
+						patch.rr_open_mode = dialogMode(target);
 					}
 				}
 			}
