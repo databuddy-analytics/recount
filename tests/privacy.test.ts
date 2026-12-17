@@ -294,6 +294,18 @@ describe("cleanRecorderEvent", () => {
 		expect(output).not.toContain("token=secret");
 	});
 
+	test("decodes CSS function and URL escapes before stripping private parameters", () => {
+		const style = String.raw`background: \url(/a?secret), u\72 l("/a\"b?secret"), \69mage-set('/b\27 c?secret' 1x type("image/png"), url(/d\(e\)\3f secret) 2x); content: "u\\rl(/text)"`;
+		const cleaned = cleanElement(element({ style })).attributes?.style;
+		expect(cleaned).toBe(
+			String.raw`background: \url(/a), u\72 l("/a%22b"), \69mage-set('/b\'c' 1x type("image/png"), url(/d\(e\)) 2x); content: "u\\rl(/text)"`
+		);
+		const escaped = String.raw`list-style: \000075\000072\00006c(/photo?secret)`;
+		expect(cleanElement(element({ style: escaped })).attributes?.style).toBe(
+			String.raw`list-style: \000075\000072\00006c(/photo)`
+		);
+	});
+
 	test("cleans image-set candidates without rewriting CSS strings or MIME types", () => {
 		const style = `background: image-set("/a(1).png?secret" 1x type("image/png"), url("/b?secret") 2x, '/c?secret' 3x); font: 16px Arial, "Open Sans"`;
 		expect(cleanElement(element({ style })).attributes?.style).toBe(

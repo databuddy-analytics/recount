@@ -76,9 +76,24 @@ const URL_ATTRIBUTES = new Set([
 const LOCAL_RESOURCE = /^#[a-zA-Z_][\w.:-]*$/;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
-const CSS_RESOURCE = /(?:url|image-set)\(/i;
-const CSS_TOKEN =
-	/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|url\(((?:[^"'()\\]|\\.)*)\)|(?:url|image-set)?\(|\)|\\./gis;
+const CSS_RESOURCE = /(?:url|image-set)\(|\\[a-z\d-]/i;
+const CSS_ESCAPE =
+	/\\(?:([\da-f]{1,6})(?:\r\n|[\t\n\f\r ])?|\r\n?|[\n\f]|(.))/gis;
+
+function decodeCss(value: string) {
+	if (!value.includes("\\")) {
+		return value;
+	}
+	return value.replace(CSS_ESCAPE, (_, hex: string, char: string) => {
+		if (!hex) {
+			return char ?? "";
+		}
+		const code = Number.parseInt(hex, 16);
+		return !code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+			? "\ufffd"
+			: String.fromCodePoint(code);
+	});
+}
 
 export function maskInput(value: string): string {
 	return "*".repeat(value.length);
@@ -147,29 +162,49 @@ export function cleanStyleUrls(
 	if (!CSS_RESOURCE.test(style)) {
 		return style;
 	}
-	function clean(url: string) {
-		return url.startsWith("data:image/") || LOCAL_RESOURCE.test(url)
-			? url
-			: cleanReplayUrl(url, maskPath, base);
-	}
+	const tokens =
+		/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|((?:[-\w]|\\(?:[\da-f]{1,6}(?:\r\n|[\t\n\f\r ])?|.))+)(\()?|[()]/gis;
+	const bare = /(?:[^"'()\\]|\\.)*(?=\))/sy;
 	const resources: boolean[] = [];
-	return style.replace(CSS_TOKEN, (token, bare: string | undefined) => {
-		if (bare !== undefined) {
-			return `url(${clean(bare.trim())})`;
+	let output = "";
+	let cursor = 0;
+	function replace(start: number, end: number, quote = "") {
+		const url = decodeCss(style.slice(start, end).trim());
+		if (url.startsWith("data:image/") || LOCAL_RESOURCE.test(url)) {
+			return;
 		}
-		const first = token[0];
-		if (first === '"' || first === "'") {
-			return resources[resources.length - 1]
-				? first + clean(token.slice(1, -1)) + first
-				: token;
-		}
-		if (token === ")") {
+		const clean = cleanReplayUrl(url, maskPath, base);
+		const escape = quote === "'" ? /['\\]/g : quote ? /["\\]/g : /['"()\\\s]/g;
+		output += style.slice(cursor, start) + clean.replace(escape, "\\$&");
+		cursor = end;
+	}
+	for (let match = tokens.exec(style); match; match = tokens.exec(style)) {
+		const [token, name, open] = match;
+		if (name && open) {
+			const fn = decodeCss(name).toLowerCase();
+			if (fn === "url") {
+				bare.lastIndex = tokens.lastIndex;
+				if (bare.test(style)) {
+					replace(tokens.lastIndex, bare.lastIndex);
+					tokens.lastIndex = bare.lastIndex + 1;
+					continue;
+				}
+			}
+			resources.push(
+				fn === "url" || fn === "image-set" || fn === "-webkit-image-set"
+			);
+		} else if (token === "(") {
+			resources.push(false);
+		} else if (token === ")") {
 			resources.pop();
-		} else if (token.endsWith("(") && first !== "\\") {
-			resources.push(token !== "(");
+		} else if (
+			resources[resources.length - 1] &&
+			(token[0] === '"' || token[0] === "'")
+		) {
+			replace(match.index + 1, tokens.lastIndex - 1, token[0]);
 		}
-		return token;
-	});
+	}
+	return output + style.slice(cursor);
 }
 
 function cleanStyleObject(
