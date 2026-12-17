@@ -877,7 +877,9 @@ function observeDocument(
 		}
 		if (relabeled || removals.length) {
 			const affected = (node: Node) =>
-				!nodeProperty(node, "isConnected") || inChangedSubtree(node, relabeled);
+				!nodeProperty(node, "isConnected") ||
+				(frames && idsFor(node) !== ids) ||
+				inChangedSubtree(node, relabeled);
 			forDocument(doc, ({ interactions }) => {
 				interactions?.flushMotion(affected);
 				interactions?.inputs?.commitMoved(affected);
@@ -1069,11 +1071,19 @@ function observeDocument(
 				if (local.aborted || (config.active && !active())) {
 					return;
 				}
-				if (mode === "queued") {
+				if (mode === "queued" || mode === "commit") {
+					if (embedding.some((frame) => hasAncestor(frame, blocked))) {
+						return;
+					}
+					const owner = nodeProperty(node, "ownerDocument");
+					if ((owner ?? node) === doc) {
+						return hasAncestor(node, blocked) ? undefined : ids.get(node);
+					}
 					if (
-						(nodeProperty(node, "ownerDocument") ?? node) !== doc ||
-						hasAncestor(node, blocked) ||
-						embedding.some((frame) => hasAncestor(frame, blocked))
+						mode !== "commit" ||
+						!owner ||
+						!roots.has(owner) ||
+						protectedBy(node, blocked)
 					) {
 						return;
 					}

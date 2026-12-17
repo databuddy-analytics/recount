@@ -116,6 +116,7 @@ function observeStyles(
 	}
 	const pending = new Map<CSSStyleSheet, CSSRule | undefined>();
 	const assignments = new Map<Root, CSSStyleSheet[] | undefined>();
+	let scheduled = false;
 	function beginEdit(sheet: CSSStyleSheet) {
 		const owner = sheet.ownerNode;
 		if (!owner || edited.has(owner)) {
@@ -146,15 +147,30 @@ function observeStyles(
 			incrementalEvent({ source: SOURCE_STYLE_SHEET_RULE, ...owner, ...patch })
 		);
 	}
+	function schedule() {
+		if (!scheduled) {
+			scheduled = true;
+			queueMicrotask(flush);
+		}
+	}
 	function flush() {
+		scheduled = false;
 		if (signal.aborted) {
 			return;
 		}
-		for (const [root, list] of assignments) {
-			adopt(root, list);
+		const roots = [...assignments.keys()];
+		for (const root of roots) {
+			const list = assignments.get(root);
+			if (assignments.delete(root)) {
+				adopt(root, list);
+			}
 		}
-		assignments.clear();
-		for (const [sheet, rule] of pending) {
+		const changes = [...pending.keys()];
+		for (const sheet of changes) {
+			const rule = pending.get(sheet);
+			if (!pending.delete(sheet)) {
+				continue;
+			}
 			const node = sheet.ownerNode;
 			if (!node) {
 				adopt(doc);
@@ -181,7 +197,6 @@ function observeStyles(
 					: undefined
 			);
 		}
-		pending.clear();
 	}
 	function queueSheetChange(sheet: CSSStyleSheet | null, rule?: CSSRule) {
 		if (!sheet || signal.aborted) {
@@ -191,9 +206,7 @@ function observeStyles(
 			queueSheetChange(sheet.parentStyleSheet);
 			return;
 		}
-		if (!pending.size) {
-			queueMicrotask(flush);
-		}
+		schedule();
 		const single =
 			beginEdit(sheet) && (!pending.has(sheet) || pending.get(sheet) === rule);
 		pending.set(sheet, single ? rule : undefined);
@@ -217,9 +230,7 @@ function observeStyles(
 			if (!root) {
 				return;
 			}
-			if (!assignments.size) {
-				queueMicrotask(flush);
-			}
+			schedule();
 			assignments.set(root, Array.isArray(list) ? list : undefined);
 		}
 		for (const slot of ["get", "set"] as const) {

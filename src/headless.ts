@@ -232,7 +232,9 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 		return id;
 	};
 	function send(event: Signal) {
-		observer?.flushMotion();
+		if (event.kind !== "scroll") {
+			observer?.flushMotion();
+		}
 		emit(event);
 	}
 	function emit(event: Signal) {

@@ -116,7 +116,7 @@ interface PointerSample {
 type Affected = (node: Node) => boolean;
 export type NodeLookup = (
 	node: Node,
-	mode?: "flush" | "queued"
+	mode?: "flush" | "queued" | "commit"
 ) => number | undefined;
 
 interface Capture {
@@ -162,7 +162,7 @@ function observeInputs(
 		if (
 			edit &&
 			!edit.field.classList.contains("rr-ignore") &&
-			idFor(edit.field, "queued") === edit.data.id
+			idFor(edit.field, "commit") === edit.data.id
 		) {
 			publish(edit.field, edit.data);
 		}
@@ -622,14 +622,20 @@ export function observeActivity(
 		}
 	}
 	if (config.recordScroll !== false) {
-		let pending = new Map<
+		const pending = new Map<
 			Node,
 			{ id: number; x: number; y: number; control?: ActionTarget }
 		>();
 		const scroll = sampleChanges(scrollInterval, signal, () => {
-			const batch = pending;
-			pending = new Map();
-			for (const [target, { id, x, y, control }] of batch) {
+			flushPointer?.();
+			const targets = [...pending.keys()];
+			for (const target of targets) {
+				const sample = pending.get(target);
+				if (!sample) {
+					continue;
+				}
+				pending.delete(target);
+				const { id, x, y, control } = sample;
 				if (idFor(target, "queued") === id) {
 					send({ source: SOURCE_SCROLL, id, x, y }, control);
 				}

@@ -1791,6 +1791,75 @@ test("a change-only edit keeps its original context unless the field becomes pri
 	}
 });
 
+test("an input handler can transfer a masked edit to a recorded frame without changing its source", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		for (const name of ["blur", "change"]) {
+			window.addEventListener(
+				name,
+				(event) => event.stopImmediatePropagation(),
+				true
+			);
+		}
+	});
+	for (const mode of [
+		"live",
+		"change",
+		"blocked",
+		"unrecorded",
+		"opt-out",
+	] as const) {
+		await page.evaluate((action) => {
+			document.body.innerHTML =
+				'<article data-replay-label="billing"><input data-replay-label="code"></article><iframe></iframe>';
+			const field = document.querySelector("input");
+			const frame = document.querySelector("iframe");
+			const destination = frame?.contentDocument?.body;
+			if (!field || !frame || !destination) {
+				throw new Error("Missing checkout frame");
+			}
+			frame.toggleAttribute("data-replay-block", action === "blocked");
+			destination.dataset.replayLabel = "shipping";
+			let active = true;
+			field.oninput = (event) => {
+				if (action === "change") {
+					event.stopPropagation();
+				}
+				active = action !== "opt-out";
+				destination.append(field);
+			};
+			window.checkoutEvents = [];
+			window.checkoutRecorder = window.replayApp.record({
+				recordInputs: action === "change" ? "change" : true,
+				recordIframes: action !== "unrecorded",
+				active: () => active,
+				emit: (e) => window.checkoutEvents.push(e),
+			});
+		}, mode);
+		await page.locator("input").focus();
+		await page.keyboard.insertText("secret");
+		expect(
+			await page.frameLocator("iframe").locator("input").inputValue()
+		).toBe("secret");
+		const events = await page.evaluate(() => {
+			window.checkoutRecorder.stop();
+			return window.checkoutEvents;
+		});
+		expect(JSON.stringify(events)).not.toContain("secret");
+		const trace = [...extractTimeline(events, { includeContext: true })];
+		const edits = trace.flatMap((event) =>
+			event.kind === "input"
+				? [[event.target?.label, event.target?.context, event.userTriggered]]
+				: []
+		);
+		expect(edits, mode).toEqual(
+			mode === "live" || mode === "change" ? [["code", "billing", true]] : []
+		);
+	}
+});
+
 test("numeric displays and SVG references update without exposing form values or link fragments", async ({
 	page,
 }) => {
@@ -2645,6 +2714,81 @@ test("stylesheet reads settle across snapshots and concurrent recorders", async 
 		}
 	});
 	expect(result).toEqual({ initial: 0, captured: 2, edits: 2, idle: 0 });
+});
+
+test("stylesheet edits inside an adoption callback reach playback", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const first = new CSSStyleSheet();
+		const second = new CSSStyleSheet();
+		first.replaceSync("p{color:red}");
+		second.replaceSync("p{color:rgb(12,34,56)}");
+		const events: ReplayEvent[] = [];
+		const counts: number[] = [];
+		const recorder = window.replayApp.record({
+			emit(event) {
+				events.push(event);
+				if (event.type === 3 && event.data.source === 15) {
+					counts.push(event.data.styleIds.length);
+					if (counts.length === 1) {
+						document.adoptedStyleSheets.push(second);
+					}
+				}
+			},
+		});
+		document.adoptedStyleSheets.push(first);
+		await Promise.resolve();
+		await Promise.resolve();
+		const beforeStop = counts.slice();
+		recorder.stop();
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		player.seek(player.duration);
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const label = doc?.querySelector("p");
+		const color = label && doc?.defaultView?.getComputedStyle(label).color;
+		player.destroy();
+		return { beforeStop, counts, color };
+	});
+	expect(result).toEqual({
+		beforeStop: [1, 2],
+		counts: [1, 2],
+		color: "rgb(12, 34, 56)",
+	});
+});
+
+test("stopping inside a stylesheet callback drains each pending root once", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const ids = await page.evaluate(async () => {
+		const shadow = document.body
+			.appendChild(document.createElement("div"))
+			.attachShadow({ mode: "open" });
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync("button{color:blue}");
+		const seen: number[] = [];
+		const recorder = window.replayApp.record({
+			emit(event) {
+				if (event.type === 3 && event.data.source === 15) {
+					seen.push(event.data.id);
+					if (seen.length === 1) {
+						recorder.stop();
+					}
+				}
+			},
+		});
+		document.adoptedStyleSheets.push(sheet);
+		shadow.adoptedStyleSheets.push(sheet);
+		await Promise.resolve();
+		return seen;
+	});
+	expect(ids).toHaveLength(2);
+	expect(new Set(ids).size).toBe(2);
 });
 
 test("in-place stylesheet edits apply to both roots and release the browser hooks", async ({
@@ -5991,7 +6135,7 @@ test("headless moves precede validation, route changes and connection events", a
 	expect(trace).toEqual(["page", 1, 2, "invalid", 3, "page", 4, "connection"]);
 });
 
-test("a scroll callback can flush a second pane without repeating the first", async ({
+test("a scroll callback can flush a newer offset without rewinding another pane", async ({
 	page,
 }) => {
 	await loadApp(page);
@@ -6001,17 +6145,30 @@ test("a scroll callback can flush a second pane without repeating the first", as
 		function pane(label: string) {
 			const el = document.body.appendChild(document.createElement("section"));
 			el.dataset.replayLabel = label;
+			el.style.cssText = "height:20px;overflow:auto";
+			el.innerHTML = '<div style="height:400px"></div>';
 			return el;
 		}
 		const first = pane("first");
 		const second = pane("second");
-		const log: (string | undefined)[] = [];
+		const third = pane("third");
+		const log: string[] = [];
+		function scroll(el: HTMLElement, y: number) {
+			el.scrollTop = y;
+			el.dispatchEvent(new Event("scroll"));
+		}
 		const recorder = window.replayApp.recordHeadless({
 			emit(event) {
 				if (event.kind === "scroll") {
-					log.push(event.target?.label);
-					if (log.length === 1) {
-						second.dispatchEvent(new Event("scroll"));
+					log.push(`${event.target?.label} ${event.y}`);
+					if (event.target?.label === "first" && event.y >= 100) {
+						scroll(second, 200);
+						if (event.y === 100) {
+							window.dispatchEvent(new Event("offline"));
+						}
+					}
+					if (event.target?.label === "third" && event.y === 150) {
+						scroll(second, 300);
 						window.dispatchEvent(new Event("offline"));
 					}
 				} else if (event.kind === "connection") {
@@ -6019,11 +6176,28 @@ test("a scroll callback can flush a second pane without repeating the first", as
 				}
 			},
 		});
-		first.dispatchEvent(new Event("scroll"));
+		scroll(first, 10);
+		for (const y of [100, 150]) {
+			scroll(first, y);
+			scroll(second, y);
+			scroll(third, y);
+			document.dispatchEvent(new Event("visibilitychange"));
+		}
 		recorder.stop();
 		return log;
 	});
-	expect(trace).toEqual(["first", "second", "connection"]);
+	expect(trace).toEqual([
+		"first 10",
+		"first 100",
+		"second 200",
+		"third 100",
+		"connection",
+		"first 150",
+		"second 200",
+		"third 150",
+		"second 300",
+		"connection",
+	]);
 });
 
 test("headless movement drains at stop and drops samples after abort or blocking", async ({
