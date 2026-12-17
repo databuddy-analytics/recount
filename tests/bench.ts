@@ -17,6 +17,7 @@ import { decodeReplay, encodeReplay } from "../src/codec";
 import {
 	EventType,
 	IncrementalSource,
+	NodeType,
 	type ReplayEvent,
 	type SerializedNode,
 } from "../src/events";
@@ -273,6 +274,99 @@ async function updates(page: Page, layout: "end" | "each") {
 	);
 }
 
+async function maskedPrices(page: Page) {
+	await page.goto("https://bench.test/");
+	await loadScript(page, "recount");
+	await loadScript(page, "rrweb");
+	await page.setContent('<!doctype html><main class="rr-mask"></main>');
+	const results = await page.evaluate(
+		async ({ snapshot, text, incremental, mutation }) => {
+			const main = document.querySelector("main");
+			if (!main) {
+				throw new Error("Missing prices");
+			}
+			const price = (i: number, tick: number) =>
+				`$${((9900 + i * 2 + tick) / 100).toFixed(2)}`;
+			const results = [];
+			for (const recorder of ["rrweb", "recount"]) {
+				main.replaceChildren();
+				const prices = Array.from({ length: 100 }, (_, i) => {
+					const span = document.createElement("span");
+					main.append(span);
+					return span.appendChild(document.createTextNode(price(i, 0)));
+				});
+				const events: ReplayEvent[] = [];
+				const masks = new Map<number, string | null>();
+				let edits = 0;
+				function read(node: SerializedNode) {
+					if (node.type === text) {
+						masks.set(node.id, node.textContent);
+					} else if ("childNodes" in node) {
+						node.childNodes.forEach(read);
+					}
+				}
+				function emit(event: ReplayEvent) {
+					events.push(event);
+					if (event.type === snapshot) {
+						read(event.data.node);
+					} else if (
+						event.type === incremental &&
+						event.data.source === mutation
+					) {
+						for (const { id, value } of event.data.texts) {
+							masks.set(id, value);
+							edits++;
+						}
+					}
+				}
+				const stop =
+					recorder === "rrweb"
+						? window.rrweb({ emit, maskAllInputs: true })
+						: window.recount({ emit }).stop;
+				if (!stop) {
+					throw new Error(`${recorder} did not start`);
+				}
+				for (let tick = 0; tick <= 60; tick++) {
+					if (tick) {
+						prices.forEach((node, i) => {
+							node.data = price(i, tick);
+						});
+						await Promise.resolve();
+					}
+					if (
+						masks.size !== prices.length ||
+						[...masks.values()].some(
+							(value, i) => value !== "*".repeat(price(i, tick).length)
+						)
+					) {
+						throw new Error(
+							`${recorder} recorded the wrong price mask at tick ${tick}`
+						);
+					}
+				}
+				stop();
+				results.push({ recorder, edits, json: JSON.stringify(events) });
+			}
+			return results;
+		},
+		{
+			snapshot: EventType.FullSnapshot,
+			text: NodeType.Text,
+			incremental: EventType.IncrementalSnapshot,
+			mutation: IncrementalSource.Mutation,
+		}
+	);
+	console.log("100 masked prices × 60 ticks · raw JSON and default gzip bytes");
+	console.table(
+		results.map(({ recorder, edits, json }) => ({
+			recorder,
+			edits,
+			bytes: Buffer.byteLength(json),
+			gzip: gzipSync(json).length,
+		}))
+	);
+}
+
 const scripts = {
 	recount: await bundle("../dist/record.js", "record"),
 	rrweb: await bundle(
@@ -332,15 +426,37 @@ function compression(rrweb: string, recount: string) {
 		encode: (data: Buffer) => Buffer,
 		decode: (data: Buffer) => Buffer
 	) {
-		const compressed = encode(input);
-		deepStrictEqual(decode(compressed), input);
+		function checked(data: Buffer) {
+			const compressed = encode(data);
+			deepStrictEqual(decode(compressed), data);
+			return compressed;
+		}
+		const compressed = checked(input);
 		return {
-			rrweb: encode(Buffer.from(rrweb)).length,
-			recount: encode(Buffer.from(recount)).length,
+			rrweb: checked(Buffer.from(rrweb)).length,
+			recount: checked(Buffer.from(recount)).length,
 			packed: compressed.length,
 			compress: medianMs(() => encode(input)),
 			decompress: medianMs(() => decode(compressed)),
 		};
+	}
+	function brotli(quality: number) {
+		return measure(
+			(data) =>
+				brotliCompressSync(data, {
+					params: { [constants.BROTLI_PARAM_QUALITY]: quality },
+				}),
+			brotliDecompressSync
+		);
+	}
+	function zstd(level: number) {
+		return measure(
+			(data) =>
+				zstdCompressSync(data, {
+					params: { [constants.ZSTD_c_compressionLevel]: level },
+				}),
+			zstdDecompressSync
+		);
 	}
 	console.log(
 		"Catalog · bytes · median compression and decompression ms on packed data"
@@ -353,20 +469,11 @@ function compression(rrweb: string, recount: string) {
 		},
 		gzip: measure(gzipSync, gunzipSync),
 		deflateRaw: measure(deflateRawSync, inflateRawSync),
-		brotli4: measure(
-			(data) =>
-				brotliCompressSync(data, {
-					params: { [constants.BROTLI_PARAM_QUALITY]: 4 },
-				}),
-			brotliDecompressSync
-		),
-		zstd3: measure(
-			(data) =>
-				zstdCompressSync(data, {
-					params: { [constants.ZSTD_c_compressionLevel]: 3 },
-				}),
-			zstdDecompressSync
-		),
+		brotli4: brotli(4),
+		brotli10: brotli(10),
+		brotli11: brotli(11),
+		zstd1: zstd(1),
+		zstd3: zstd(3),
 	});
 }
 
@@ -630,6 +737,7 @@ try {
 		console.log(`Startup in ms · ${rows} rows · baseline is rrweb`);
 		compareTimes(await startup(page, rows));
 	}
+	await maskedPrices(page);
 	const directory = process.argv[2];
 	if (directory) {
 		await mutationBench(page, directory);
