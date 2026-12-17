@@ -10,27 +10,27 @@ npm install @databuddy/replay
 
 | Import from `@databuddy/replay` | What you get | Minified JS | Gzip |
 | --- | --- | ---: | ---: |
-| `/headless` → `recordHeadless` | Live actions, form validation and errors | 10,503 B | 4,398 B |
-| `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 5,632 B | 2,510 B |
+| `/headless` → `recordHeadless` | Live actions, form validation and errors | 11,071 B | 4,627 B |
+| `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 7,024 B | 3,049 B |
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,103 B | 627 B |
-| `/record` → `record` | Snapshots, DOM changes and interactions | 27,321 B | 10,778 B |
-| `/dom` → `recordDOM` | Snapshots and DOM changes only | 15,810 B | 6,623 B |
-| `/player` → `createPlayer` | Sandboxed playback and seeking | 17,955 B | 7,507 B |
+| `/record` → `record` | Snapshots, DOM changes and interactions | 28,134 B | 11,265 B |
+| `/dom` → `recordDOM` | Snapshots and DOM changes only | 16,806 B | 7,079 B |
+| `/player` → `createPlayer` | Sandboxed playback and seeking | 18,471 B | 7,693 B |
 
 ## Benchmarks
 
-Against rrweb 2.4.0, Recount used **63.2% less recorder JavaScript**, started **2.92× faster** on 1,000 products and finished eight seeks **10.54× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
+Against rrweb 2.4.0, Recount used **62.1% less recorder JavaScript**, started **3.03× faster** on 1,000 products and finished eight seeks **11.28× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
 
 ### Browser JavaScript
 
 ```text
                                      Minified        Gzip
-Recorder · 63.2% fewer bytes · 2.72×
-Recount  ██▍                         27,321 B    10,778 B
+Recorder · 62.1% fewer bytes · 2.64×
+Recount  ██▍                         28,134 B    11,265 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
-Player · 93.6% fewer bytes · 15.60×
-Recount  █▌                          17,955 B     7,507 B
+Player · 93.4% fewer bytes · 15.17×
+Recount  █▌                          18,471 B     7,693 B
 rrweb    ████████████████████████   280,141 B    86,897 B
 ```
 
@@ -40,9 +40,9 @@ Time for `record()` to return with a full snapshot and observers installed. The 
 
 | Products | rrweb median | Recount median | Speedup | rrweb p95 | Recount p95 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 0.590 ms | 0.255 ms | **2.31×** | 0.675 ms | 0.300 ms |
-| 1,000 | 5.935 ms | 2.035 ms | **2.92×** | 7.720 ms | 3.185 ms |
-| 5,000 | 32.825 ms | 11.235 ms | **2.92×** | 39.610 ms | 14.975 ms |
+| 100 | 0.595 ms | 0.250 ms | **2.38×** | 0.650 ms | 0.275 ms |
+| 1,000 | 5.550 ms | 1.830 ms | **3.03×** | 7.255 ms | 2.200 ms |
+| 5,000 | 31.770 ms | 9.800 ms | **3.24×** | 35.875 ms | 13.305 ms |
 
 ### Updating 1,000 products
 
@@ -50,10 +50,10 @@ We changed 900 prices and 900 stock flags and replaced 100 rows in 100 batches. 
 
 | Page measures size | No recorder | rrweb | Recount | Speedup vs rrweb |
 | --- | ---: | ---: | ---: | ---: |
-| Once at the end | 3.045 ms | 6.745 ms | 5.965 ms | **1.13×** |
-| After each batch | 14.615 ms | 18.455 ms | 17.690 ms | **1.04×** |
+| Once at the end | 2.770 ms | 5.940 ms | 5.455 ms | **1.09×** |
+| After each batch | 14.000 ms | 17.380 ms | 16.780 ms | **1.04×** |
 
-These are medians. With one layout at the end, Recount took longer at the 95th percentile (8.915 ms vs 7.530 ms).
+These are medians. With one layout at the end, the 95th percentiles were within 0.020 ms of each other (8.735 ms for rrweb and 8.715 ms for Recount). The order changed between runs.
 
 ### Masked price updates
 
@@ -61,8 +61,8 @@ We raised 100 prices by one cent 60 times. Only 30 prices crossed $100 and neede
 
 | Recorder | Text edits | Raw JSON | Gzip |
 | --- | ---: | ---: | ---: |
-| rrweb | 6,000 | 187,059 B | 3,935 B |
-| Recount | 30 | 15,643 B | 1,051 B |
+| rrweb | 6,000 | 187,059 B | 3,932 B |
+| Recount | 30 | 15,643 B | 1,050 B |
 
 That saved **91.6%** of the raw bytes and **73.3%** with gzip. Both files use the original event arrays. Public prices still record every visible change.
 
@@ -72,8 +72,8 @@ Both players loaded the rrweb recording from the product test. We spaced the 100
 
 | Eight seeks | rrweb | Recount | Speedup |
 | --- | ---: | ---: | ---: |
-| Median | 124.905 ms | 11.850 ms | **10.54×** |
-| p95 | 138.450 ms | 14.025 ms | **9.87×** |
+| Median | 112.730 ms | 9.995 ms | **11.28×** |
+| p95 | 120.990 ms | 11.600 ms | **10.43×** |
 
 The timer covers synchronous work in the seek calls. It excludes startup and painting. Recount reuses the existing page when the requested state can be reached by applying later events.
 
@@ -83,14 +83,14 @@ Both recorders ran the same six [rrweb 2.4.0 benchmark pages](https://github.com
 
 | Page change | rrweb | Recount | Speedup |
 | --- | ---: | ---: | ---: |
-| Move a list of 10,000 items | 56.1 ms | 30.3 ms | **1.85×** |
-| Add, remove and re-add 10,000 nodes | 48.5 ms | 26.4 ms | **1.84×** |
-| Change 10,000 classes | 7.7 ms | 6.7 ms | **1.15×** |
-| Build 100 trees, 257 levels deep | 149.1 ms | 80.3 ms | **1.86×** |
-| Nest 1,000 elements one by one | 14.2 ms | 9.0 ms | **1.58×** |
-| Insert 1,000 branches of 10 nodes | 34.1 ms | 17.7 ms | **1.93×** |
+| Move a list of 10,000 items | 54.3 ms | 28.5 ms | **1.91×** |
+| Add, remove and re-add 10,000 nodes | 46.8 ms | 24.5 ms | **1.91×** |
+| Change 10,000 classes | 7.8 ms | 6.0 ms | **1.30×** |
+| Build 100 trees, 257 levels deep | 141.1 ms | 70.5 ms | **2.00×** |
+| Nest 1,000 elements one by one | 14.3 ms | 8.7 ms | **1.64×** |
+| Insert 1,000 branches of 10 nodes | 31.5 ms | 17.0 ms | **1.85×** |
 
-The smallest gap was on class changes. Across the three runs, rrweb took 1.06× to 1.17× as long as Recount.
+The smallest gap was on class changes. Across the three runs, rrweb took 1.12× to 1.70× as long as Recount.
 
 ### Recording size and compression
 
@@ -99,19 +99,19 @@ Each recorder captured the same 1,000 products and 100 update batches. The first
 | Compression | rrweb JSON | Recount JSON | Recount packed | Compress | Decompress |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | None | 578,539 B | 554,739 B | 139,424 B | — | — |
-| Gzip | 44,657 B | 41,960 B | 6,311 B | 0.186 ms | 0.052 ms |
-| Raw DEFLATE | 44,639 B | 41,942 B | 6,293 B | 0.178 ms | 0.031 ms |
-| Brotli 4 | 31,724 B | 29,101 B | 3,780 B | 0.163 ms | 0.046 ms |
-| Brotli 10 | 18,101 B | 16,331 B | 2,888 B | 35.135 ms | 0.055 ms |
-| Brotli 11 | 18,468 B | 17,969 B | 3,029 B | 149.605 ms | 0.051 ms |
-| Zstandard 1 | 20,755 B | 18,993 B | 3,781 B | 0.050 ms | 0.028 ms |
-| Zstandard 3 | 25,452 B | 22,625 B | 4,016 B | 0.049 ms | 0.032 ms |
+| Gzip | 44,659 B | 41,954 B | 6,310 B | 0.182 ms | 0.051 ms |
+| Raw DEFLATE | 44,641 B | 41,936 B | 6,292 B | 0.169 ms | 0.029 ms |
+| Brotli 4 | 31,754 B | 29,116 B | 3,765 B | 0.156 ms | 0.045 ms |
+| Brotli 10 | 18,143 B | 16,364 B | 2,823 B | 34.347 ms | 0.055 ms |
+| Brotli 11 | 18,565 B | 18,010 B | 3,057 B | 148.260 ms | 0.046 ms |
+| Zstandard 1 | 20,755 B | 18,991 B | 3,785 B | 0.049 ms | 0.027 ms |
+| Zstandard 3 | 25,455 B | 22,601 B | 4,011 B | 0.048 ms | 0.027 ms |
 
 Packing removed **74.9%** of Recount’s JSON bytes in this catalog. With gzip, the packed file was **85.9% smaller** than gzipped rrweb JSON. Repeated product rows compress particularly well. These figures apply to one synthetic recording and exclude rrweb’s optional packer.
 
-Compression times cover only the packed bytes. Packing took 0.516 ms and unpacking took 0.633 ms. Reading the decoded events with `extractTimeline` took 0.346 ms in Bun without a browser.
+Compression times cover only the packed bytes. Packing took 0.498 ms and unpacking took 0.592 ms. Reading the decoded events with `extractTimeline` took 0.318 ms in Bun without a browser.
 
-Use `writeReplayFile` for portable gzip. For server storage, Brotli 10 produced the smallest catalog. Zstandard 1 compressed it in 0.050 ms and used 893 B more. A storage service can compress the UTF-8 output of `encodeReplay` separately. Save the compression method with the batch and decompress before calling `decodeReplay`.
+Use `writeReplayFile` for portable gzip. For server storage, Brotli 10 produced the smallest catalog. Zstandard 1 compressed it in 0.049 ms and used 962 B more. A storage service can compress the UTF-8 output of `encodeReplay` separately. Save the compression method with the batch and decompress before calling `decodeReplay`.
 
 ### File encoding
 
@@ -156,7 +156,7 @@ const recorder = recordHeadless({
 });
 ```
 
-Use fixed public names in `data-replay-label`. A click on a button icon identifies the button and keeps the icon’s session-local ID. An empty required email field can emit this event.
+Use fixed public names in `data-replay-label`. A click on a button icon identifies the button and keeps the icon’s session-local ID. An unlabeled field can inherit the identifier from a wrapping `<label>` without a `for` attribute. An empty required email field can emit this event.
 
 ```json
 {"kind":"invalid","nodeId":2,"target":{"tag":"input","type":"email","label":"email"},"userTriggered":true,"reason":"valueMissing","offsetMs":830}
@@ -165,7 +165,7 @@ Use fixed public names in `data-replay-label`. A click on a button icon identifi
 - `offsetMs` measures time since start. Page events report the viewport and URL on entry and path changes. Query or hash changes alone produce no event.
 - The timeline includes clicks, touch, focus, scroll, resize, selection counts, media controls, visibility, connectivity, form attempts, resets and validation. A submit event records an attempt. `userTriggered` reflects browser trust.
 - Text edits coalesce until change, blur or validation. Silent script writes are ignored. Error events give categories only, without messages, stack traces or payloads. Disable them with `recordErrors: false`.
-- Enable movement with `recordMovement: true` and pointer capture on. Each recorder observes one document and events that cross open shadow boundaries. Start one in each frame you control.
+- Enable movement with `recordMovement: true` and pointer capture on. Start a recorder in each frame you control. A click, focus or input event that reaches the document from an open shadow tree also starts form tracking inside that tree. Earlier events confined to the tree can be missed.
 
 ### Read a visual recording without a browser
 
@@ -195,9 +195,38 @@ We counted `JSON.stringify` output with `tiktoken` 1.0.22 and `o200k_base`, excl
 
 Pass one continuous iterable in capture order in Node, Bun or a worker. Both `extractTimeline` and `replayActions` can read a generator that yields events from successive decoded chunks. Stopping at the first matching action leaves later chunks unread. Event indexes and times span the entire session.
 
-The timeline follows node IDs, control state and edit counts across snapshots. Unknown targets keep their IDs. It omits text, values, styles and custom payloads. Live-only signals such as validation failures cannot be reconstructed.
+The timeline follows node IDs, control state and edit counts across snapshots. Unknown targets keep their IDs. A page entry can repeat with a new snapshot. It does not establish that the visitor navigated. The timeline omits text, values, styles and custom payloads. Live-only signals such as validation failures cannot be reconstructed.
 
 `extractTimeline` accepts `maskPath` and `recordMovement`. Batched movement can have earlier offsets than preceding events. `index` always points to the source event. For just pointer, touch, focus, input and media actions, use `replayActions(events)` from `/events`.
+
+### What happened after a retry?
+
+Two people can click the same retry button and see different results. Give the feedback element a public label, for example `<p role="status" data-replay-label="awaiting-carrier">`. Update the label when the status changes. Pass `includeNotices: true` when reading a visual recording to keep the actions and feedback together.
+
+```ts
+const steps = [];
+for (const event of extractTimeline(events, { includeNotices: true })) {
+  if (event.kind === "click" || (event.kind === "input" && event.userTriggered)) {
+    steps.push([event.offsetMs, event.kind, event.target?.label]);
+  } else if (event.kind === "changes") {
+    for (const notice of event.notices ?? []) {
+      steps.push([event.offsetMs, notice.role, notice.label]);
+    }
+  }
+}
+```
+
+In a synthetic run of 60 cases, two agents independently identified all five retries that still showed `processing` at close. One worked from 85 recording chunks. The other received only the steps above, **95.1% fewer tokens** than the timeline. We used the same tokenizer as the checkout example.
+
+| Input | Entries | JSON bytes | Tokens |
+| --- | ---: | ---: | ---: |
+| Decoded recording | 1,993 | 1,595,830 | 517,642 |
+| Timeline with notices | 1,793 | 228,104 | 71,538 |
+| Clicks, user edits and notices | 405 | 11,922 | 3,517 |
+
+The filter suits a single queue. Keep node IDs and request context when several requests can overlap.
+
+Notices cover labeled alerts and statuses added, relabeled or revealed in the recorded DOM. The reader skips snapshots, blocked regions, `hidden`, `aria-hidden="true"` and closed dialogs. It cannot evaluate CSS or verify that a backend operation succeeded. Strict 1.0.0 timeline readers reject the optional [notices field](format/README.md#timeline). Leave the option off when sending timelines to those readers.
 
 ## Visual replay
 
@@ -229,7 +258,7 @@ Both recorders support `active` for consent checks. Call `stop()` to drain pendi
 | Sensitive areas | `data-replay-block` or `rr-block` excludes the subtree. Visual playback keeps a sized placeholder. |
 | Page text | Masked by default in visual recordings. Use `data-replay-unmask` or `maskText: false` for public text. The `rr-mask` class keeps text and numeric display values private even within public sections. |
 | Display values | Progress bars, meters and numbered list items retain their numeric values outside private regions. `maskDisplayValues: true` masks these values and strips fragments from SVG `href` changes. Local SVG references in snapshots are preserved. |
-| Fields | Visual recordings mask typed values. Length and checked state can remain visible. Dropdown choices are omitted. Use `recordInputs: false` to omit field state. |
+| Fields | Visual recordings mask typed values. Length and checked state can remain visible. Number inputs display the mask as a placeholder during playback. Dropdown choices are omitted. Use `recordInputs: false` to omit field state. |
 | URLs | Credentials, query strings and fragments are stripped. Use `maskPath` for identifiers in paths. |
 | Labels and metadata | Labels are copied verbatim. CSS, classes, IDs and custom attributes can contain private data. Inspect a test recording before collecting sessions. |
 
