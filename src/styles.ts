@@ -12,6 +12,7 @@ import {
 	isTag,
 	observeMethod,
 	observeProperty,
+	onAbort,
 } from "./observers";
 import { cleanStyleUrls, type MaskPath } from "./privacy";
 
@@ -207,11 +208,51 @@ function observeStyles(
 		}
 		return false;
 	}
+	const hooks = new WeakMap<object, ReturnType<typeof observeAdoptions>>();
+	function observeAdoptions(proto: object) {
+		const controller = new AbortController();
+		const roots = new Map<object, Root>();
+		function queue(target: object, list: unknown) {
+			const root = roots.get(target);
+			if (!root) {
+				return;
+			}
+			if (!assignments.size) {
+				queueMicrotask(flush);
+			}
+			assignments.set(root, Array.isArray(list) ? list : undefined);
+		}
+		for (const slot of ["get", "set"] as const) {
+			observeProperty(
+				proto,
+				"adoptedStyleSheets",
+				slot,
+				queue,
+				controller.signal
+			);
+		}
+		const group = { controller, roots };
+		hooks.set(proto, group);
+		return group;
+	}
 	function watch(root: Root, local: AbortSignal) {
-		adopt(root);
 		if (!win) {
 			return;
 		}
+		const proto: object =
+			root === doc ? win.Document.prototype : Object.getPrototypeOf(root);
+		const group = hooks.get(proto) ?? observeAdoptions(proto);
+		group.roots.set(root, root);
+		onAbort(local, () => {
+			assignments.delete(root);
+			forget(root);
+			group.roots.delete(root);
+			if (!group.roots.size) {
+				group.controller.abort();
+				hooks.delete(proto);
+			}
+		});
+		adopt(root);
 		const loaded = ({ target }: Event) => {
 			if (
 				isTag(target, "link") ||
@@ -226,27 +267,6 @@ function observeStyles(
 		root.addEventListener("error", loaded, { capture: true, signal: local });
 	}
 	if (win) {
-		for (const proto of [win.Document.prototype, win.ShadowRoot.prototype]) {
-			for (const slot of ["get", "set"] as const) {
-				observeProperty(
-					proto,
-					"adoptedStyleSheets",
-					slot,
-					(root, list) => {
-						if (
-							root instanceof win.Document ||
-							root instanceof win.ShadowRoot
-						) {
-							if (!assignments.size) {
-								queueMicrotask(flush);
-							}
-							assignments.set(root, Array.isArray(list) ? list : undefined);
-						}
-					},
-					signal
-				);
-			}
-		}
 		for (const method of [
 			"insertRule",
 			"deleteRule",
@@ -322,5 +342,5 @@ function observeStyles(
 			);
 		}
 	}
-	return { watch, forget, flush, syncText };
+	return { watch, flush, syncText };
 }

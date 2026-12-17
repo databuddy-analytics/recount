@@ -995,7 +995,6 @@ function observeDocument(
 	function unwatch(root: Root) {
 		const watched = roots.get(root);
 		watched?.interactions?.drain();
-		styles.get(isShadowRoot(root) ? root.ownerDocument : root)?.forget(root);
 		watched?.controller.abort();
 		roots.delete(root);
 	}

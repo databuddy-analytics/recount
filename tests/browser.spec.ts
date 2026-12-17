@@ -2666,6 +2666,91 @@ test("in-place stylesheet edits apply to both roots and release the browser hook
 	});
 });
 
+test("a moved shadow tree follows stylesheet edits in its new document", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const results = await page.evaluate(async () => {
+		const app = window.replayApp;
+		const colors = [];
+		const expected = [];
+		for (const move of ["immediate", "delayed", "remove-frame"]) {
+			const frame = document.body.appendChild(document.createElement("iframe"));
+			const child = frame.contentDocument;
+			if (!child) {
+				throw new Error("Missing frame");
+			}
+			const [from, to] =
+				move === "remove-frame" ? [child, document] : [document, child];
+			if (!from.defaultView || !to.defaultView) {
+				throw new Error("Missing window");
+			}
+			const host = from.body.appendChild(from.createElement("article"));
+			const root = host.attachShadow({ mode: "open" });
+			const pay = root.appendChild(from.createElement("button"));
+			pay.textContent = "Pay";
+			const getter = () =>
+				Object.getOwnPropertyDescriptor(
+					Object.getPrototypeOf(root),
+					"adoptedStyleSheets"
+				)?.get;
+			const original = getter();
+			const old = new from.defaultView.CSSStyleSheet();
+			old.replaceSync("button{color:red}");
+			root.adoptedStyleSheets = [old];
+			const next = new to.defaultView.CSSStyleSheet();
+			next.replaceSync("button{color:blue}");
+			const events: ReplayEvent[] = [];
+			const recorder = app.record({
+				recordIframes: true,
+				emit: (event) => events.push({ ...event, timestamp: events.length }),
+			});
+			to.body.append(host);
+			if (move === "remove-frame") {
+				frame.remove();
+			}
+			if (move !== "immediate") {
+				await Promise.resolve();
+			}
+			root.adoptedStyleSheets = [next];
+			await Promise.resolve();
+			next.replaceSync("button{color:green}");
+			await Promise.resolve();
+			const green = events.length - 1;
+			const first = to.defaultView.getComputedStyle(pay).color;
+			old.replaceSync("button{color:purple}");
+			await Promise.resolve();
+			next.insertRule("button{color:orange}", 1);
+			expected.push(first, to.defaultView.getComputedStyle(pay).color, first);
+			recorder.stop();
+			if (getter() !== original) {
+				throw new Error("Leaked adoptedStyleSheets observer");
+			}
+			const stage = document.body.appendChild(document.createElement("div"));
+			const player = app.createPlayer({ root: stage, events });
+			for (const time of [green, player.duration, green]) {
+				player.seek(time);
+				const top = stage.querySelector("iframe")?.contentDocument;
+				const doc =
+					to === document ? top : top?.querySelector("iframe")?.contentDocument;
+				const button = doc
+					?.querySelector("article")
+					?.shadowRoot?.querySelector("button");
+				colors.push(button && doc?.defaultView?.getComputedStyle(button).color);
+			}
+			player.destroy();
+			stage.remove();
+			host.remove();
+			frame.remove();
+		}
+		return { colors, expected };
+	});
+	expect(results.colors).toEqual(results.expected);
+	expect(new Set(results.colors)).toEqual(
+		new Set(["rgb(0, 128, 0)", "rgb(255, 165, 0)"])
+	);
+});
+
 test("reusing a shared sheet sends one definition and keeps every copy current", async ({
 	page,
 }) => {
