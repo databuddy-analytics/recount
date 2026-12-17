@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { extractTimeline } from "../src/headless";
 import type {
 	Recorder,
 	ReplayEvent,
@@ -284,6 +285,47 @@ test("skipped markup leaves contiguous ids and list edits replay in sibling orde
 		contiguous: true,
 		leaked: false,
 	});
+});
+
+test("masked quantities stay visible on number inputs and clearing restores the hint", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const steps = await page.evaluate(() => {
+		const input = document.createElement("input");
+		input.type = "number";
+		input.defaultValue = "27591";
+		input.placeholder = "amount";
+		document.body.append(input);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		input.value = "672";
+		input.defaultValue = "7";
+		input.placeholder = "new hint";
+		input.value = "";
+		input.defaultValue = "3299";
+		recorder.stop();
+		if (JSON.stringify(events).includes("27591")) {
+			throw new Error("Quantity exposed");
+		}
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events: [] });
+		const values = [];
+		for (const event of events) {
+			player.append([event]);
+			player.seek(player.duration);
+			const field = root
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("input[type=number]");
+			if (field) {
+				values.push(field.getAttribute("placeholder"));
+			}
+		}
+		player.destroy();
+		return values;
+	});
+	expect(steps).toEqual(["*****", "***", "***", "*** ****", "*** ****"]);
 });
 
 test("masked typing arrives before blur and stop drains each change once", async ({
@@ -961,8 +1003,15 @@ test("snapshots preserve form masking, shadow text and independent style changes
 		}
 		shadow.innerHTML =
 			"<span>In stock</span><span contenteditable>private-name</span>";
+		b.setAttribute(
+			"style",
+			String.raw`--icon: u\72 l("/icon\"mark?private-token");padding:3px`
+		);
 		const events: ReplayEvent[] = [];
 		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		if (!JSON.stringify(events).includes("/icon%22mark")) {
+			throw new Error("Missing escaped image path");
+		}
 		a.style.cssText = "color: blue !important; --new: 2";
 		b.style.cssText = "padding: 3px; --image: url(/item.png?private-code)";
 		recorder.stop();
@@ -1120,6 +1169,34 @@ test("display masking covers snapshots, inserted elements and attribute changes"
 	expect(data.match(/"value":"\*{6}"/g)).toHaveLength(3);
 	expect(data).toContain("#empty");
 	expect(data).toContain("New");
+});
+
+test("a second edit after blur survives an identical mask without duplicating change events", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	const field = page.getByLabel("Address");
+	for (const value of ["first", "other"]) {
+		await field.fill(value);
+		await field.blur();
+	}
+	const captured = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		return window.checkoutEvents;
+	});
+	const inputs = captured.flatMap((e) =>
+		e.type === EventType.IncrementalSnapshot &&
+		e.data.source === IncrementalSource.Input
+			? [e.data.text]
+			: []
+	);
+	expect(inputs).toEqual(["*****", "*****"]);
 });
 
 test("change-only input records the final masked length on change and when hidden", async ({
@@ -1424,6 +1501,37 @@ test("identical attributes cost no events and removing an inline style removes i
 		attrs: [false, "loading", "****", "present", "** ***", "ready"],
 		leaked: false,
 	});
+});
+
+test("an interaction can trigger a privacy snapshot without being lost or revealing a blocked target", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(async () => {
+		const button = document.createElement("button");
+		button.dataset.replayLabel = "save";
+		const wrapper = document.createElement("aside");
+		const inner = wrapper.appendChild(document.createElement("button"));
+		inner.dataset.replayLabel = "details";
+		document.body.append(button, wrapper);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		wrapper.className = "rr-block";
+		button.click();
+		inner.click();
+		await Promise.resolve();
+		wrapper.className = "";
+		inner.click();
+		recorder.stop();
+		return events;
+	});
+	expect(
+		[...extractTimeline(events)].flatMap((e) =>
+			e.kind === "click" ? [e.target?.label] : []
+		)
+	).toEqual(["save", "details"]);
 });
 
 test("class churn only replaces the snapshot when blocking actually changes", async ({
@@ -3671,6 +3779,223 @@ test("headless checkout explains failures and retries without reading field valu
 	]);
 });
 
+test("agents can separate a retry from hidden notices and previous frame history", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(async () => {
+		const panel = document.body.appendChild(document.createElement("div"));
+		const message = document.body.appendChild(document.createElement("p"));
+		message.role = "status";
+		message.dataset.replayLabel = "old";
+		const saved: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			recordIframes: true,
+			emit: (e) => saved.push(e),
+		});
+		message.role = "alert";
+		message.dataset.replayLabel = "timeout";
+		message.textContent = "private-details";
+		await Promise.resolve();
+		message.role = "status";
+		message.dataset.replayLabel = "pending";
+		panel.innerHTML = `
+			<aside hidden><p role="alert" data-replay-label="declined"></p></aside>
+			<p aria-hidden="true" role="status" data-replay-label="refund-issued"></p>
+			<div role="status" data-replay-label=""></div>
+			<button data-replay-label="private-action"></button>
+			<iframe></iframe>`;
+		const doc = panel.querySelector("iframe")?.contentDocument;
+		const aside = panel.querySelector("aside");
+		if (!doc || !aside) {
+			throw new Error("Missing history");
+		}
+		doc.body.innerHTML =
+			'<p role="status" data-replay-label="old-history"></p>';
+		await Promise.resolve();
+		recorder.snapshot();
+		aside.hidden = false;
+		message.dataset.replayLabel = "pending";
+		recorder.stop();
+		return window.replayApp.decodeReplay(window.replayApp.encodeReplay(saved));
+	});
+	expect(JSON.stringify(events)).toContain("old-history");
+	expect(JSON.stringify([...extractTimeline(events)])).not.toContain("notices");
+	const trace = [...extractTimeline(events, { includeNotices: true })];
+	expect(JSON.stringify(trace)).not.toMatch(/private-|old|refund-issued/);
+	expect(
+		trace.flatMap((e) => (e.kind === "changes" ? (e.notices ?? []) : []))
+	).toMatchObject([
+		{ role: "alert", label: "timeout" },
+		{ role: "status", label: "pending" },
+		{ role: "alert", label: "declined" },
+	]);
+	expect(
+		parseRecount(encodeRecount({ kind: "timeline", events: trace }))
+	).toEqual({ kind: "timeline", events: trace });
+});
+
+test("the timeline follows the dialogs a user opens while other decisions preload", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const { saved, visible } = await page.evaluate(async () => {
+		const saved: ReplayEvent[] = [];
+		const visible: string[] = [];
+		function panel() {
+			const dialog = document.body.appendChild(
+				document.createElement("dialog")
+			);
+			const status = dialog.appendChild(document.createElement("p"));
+			status.role = "status";
+			return { dialog, status };
+		}
+		const current = panel();
+		const history = panel();
+		const recorder = window.replayApp.record({ emit: (e) => saved.push(e) });
+		for (const label of ["pending", "declined", "declined", "review"]) {
+			current.status.dataset.replayLabel = label;
+			await Promise.resolve();
+			current.dialog.showModal();
+			history.status.dataset.replayLabel = label + "-old";
+			await Promise.resolve();
+			for (const node of [current.status, history.status]) {
+				if (node.getClientRects().length && node.dataset.replayLabel) {
+					visible.push(node.dataset.replayLabel);
+				}
+			}
+			current.dialog.close();
+			await Promise.resolve();
+		}
+		recorder.stop();
+		return { saved, visible };
+	});
+	expect(visible).toHaveLength(4);
+	const trace = [...extractTimeline(saved, { includeNotices: true })];
+	expect(
+		trace.flatMap((e) =>
+			e.kind === "changes" ? (e.notices?.map((n) => n.label) ?? []) : []
+		)
+	).toEqual(visible);
+});
+
+test("headless form retries in nested open roots keep validation, submission and reset separate", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const log = await page.evaluate(() => {
+		const host = document.body.appendChild(document.createElement("section"));
+		const outer = host.attachShadow({ mode: "open" });
+		const child = outer.appendChild(document.createElement("div"));
+		const inner = child.attachShadow({ mode: "open" });
+		inner.innerHTML =
+			'<form data-replay-label="preferences"><input type="email" data-replay-label="contact" required><button>Save</button></form>';
+		const form = inner.querySelector("form");
+		const field = inner.querySelector("input");
+		const save = inner.querySelector("button");
+		if (!form || !field || !save) {
+			throw new Error("Missing form");
+		}
+		form.onsubmit = (event) => event.preventDefault();
+		const events: TimelineEvent[] = [];
+		const recorder = window.replayApp.recordHeadless({
+			recordPointer: false,
+			emit: (event) => events.push(event),
+		});
+		save.click();
+		for (const value of ["private-text", "private-text@example.test"]) {
+			field.value = value;
+			field.dispatchEvent(new Event("input", { composed: true }));
+			save.click();
+		}
+		form.reset();
+		host.className = "rr-block";
+		save.click();
+		host.className = "";
+		const frame = document.createElement("iframe");
+		frame.className = "rr-block";
+		document.body.append(frame);
+		frame.contentDocument?.body.append(host);
+		form.reset();
+		document.body.append(host);
+		recorder.stop();
+		save.click();
+		return events;
+	});
+	expect(JSON.stringify(log)).not.toContain("private-text");
+	expect(log.filter((e) => e.kind !== "page")).toMatchObject([
+		{ kind: "invalid", reason: "valueMissing", target: { label: "contact" } },
+		{ kind: "input" },
+		{ kind: "invalid", reason: "typeMismatch", target: { label: "contact" } },
+		{ kind: "input" },
+		{ kind: "submit", target: { label: "preferences" } },
+		{ kind: "reset", target: { label: "preferences" } },
+	]);
+});
+
+test("timelines resolve opt-in labels at each action when a form reuses controls", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		document.body.innerHTML =
+			'<label data-replay-label="alerts"><span><input type="checkbox"></span>private-text</label>';
+		const label = document.querySelector("label");
+		const box = document.querySelector("input");
+		if (!label || !box) {
+			throw new Error("Missing checkbox");
+		}
+		const events: ReplayEvent[] = [];
+		const live: TimelineEvent[] = [];
+		const headless = window.replayApp.recordHeadless({
+			emit: (e) => live.push(e),
+		});
+		const visual = window.replayApp.record({ emit: (e) => events.push(e) });
+		box.click();
+		label.dataset.replayLabel = "reports";
+		box.checked = false;
+		box.click();
+		visual.snapshot();
+		box.click();
+		box.dataset.replayLabel = "weekly";
+		box.click();
+		box.removeAttribute("data-replay-label");
+		label.htmlFor = "unrelated";
+		box.click();
+		visual.stop();
+		headless.stop();
+		const saved = window.replayApp.decodeReplay(
+			window.replayApp.encodeReplay(events)
+		);
+		return { live, offline: [...window.replayApp.extractTimeline(saved)] };
+	});
+	expect(JSON.stringify(result)).not.toContain("private-text");
+	for (const log of [result.live, result.offline]) {
+		expect(
+			log.flatMap((e) => (e.kind === "click" ? [e.target?.label] : []))
+		).toEqual(["alerts", "reports", "reports", "weekly", undefined]);
+		expect(
+			log.flatMap((e) =>
+				e.kind === "input" && e.userTriggered
+					? [[e.target?.label, e.checked]]
+					: []
+			)
+		).toEqual([
+			["alerts", true],
+			["reports", true],
+			["reports", false],
+			["weekly", true],
+			[undefined, false],
+		]);
+	}
+	expect(
+		result.offline.find((e) => e.kind === "input" && !e.userTriggered)
+	).toMatchObject({
+		target: { label: "reports" },
+		checked: false,
+	});
+});
+
 test("headless recording respects shadow boundaries, live blocks, consent, abort and disabled observers", async ({
 	page,
 }) => {
@@ -3980,6 +4305,53 @@ test("headless movement drains pending samples at stop and discards them at abor
 		return [run(target, false), run(target, true)];
 	});
 	expect(result).toEqual([[11, 31], [11]]);
+});
+
+test("frame controls created by the parent keep clicks, movement and input", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		const frame = document.body.appendChild(document.createElement("iframe"));
+		const doc = frame.contentDocument;
+		if (!doc) {
+			throw new Error("Missing frame");
+		}
+		const group = document.createElement("section");
+		group.innerHTML =
+			'<input data-replay-label="previous"><button data-replay-label="reserve"><span>Reserve</span></button>';
+		doc.body.append(group);
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			recordIframes: true,
+			emit: (e) => window.checkoutEvents.push(e),
+		});
+		const input = group.querySelector("input");
+		if (!input) {
+			throw new Error("Missing quantity");
+		}
+		input.dataset.replayLabel = "amount";
+		input.value = "private-autofill";
+	});
+	const widget = page.frameLocator("iframe");
+	await widget.locator("input").fill("private-value");
+	await widget.locator("span").click();
+	const events = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		return window.checkoutEvents;
+	});
+	expect(JSON.stringify(events)).not.toMatch(/private-value|private-autofill/);
+	const actions = [...extractTimeline(events, { recordMovement: true })];
+	expect(
+		actions.filter((e) => e.kind === "input" || e.kind === "click")
+	).toMatchObject([
+		{ kind: "input", target: { label: "amount" }, userTriggered: false },
+		{ kind: "input", target: { label: "amount" }, userTriggered: true },
+		{ kind: "click", target: { label: "reserve" } },
+	]);
+	expect(
+		actions.some((e) => e.kind === "move" && e.target?.label === "reserve")
+	).toBe(true);
 });
 
 test("private regions cover nested frame documents, edits and interactions", async ({

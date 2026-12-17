@@ -34,6 +34,33 @@ export function isElement(node: Node): node is Element {
 	return node.nodeType === 1;
 }
 
+export function isNode(target: object | null | undefined): target is Node {
+	return (
+		!!target && "nodeType" in target && typeof target.nodeType === "number"
+	);
+}
+
+export function isElementTarget(target: object | null | undefined) {
+	return isNode(target) && isElement(target);
+}
+
+export function isTag<K extends keyof HTMLElementTagNameMap>(
+	node: object | null | undefined,
+	name: K
+): node is HTMLElementTagNameMap[K] {
+	return (
+		isElementTarget(node) &&
+		node.localName === name &&
+		node.namespaceURI === "http://www.w3.org/1999/xhtml"
+	);
+}
+
+export function isField(node: object | null | undefined) {
+	return (
+		isTag(node, "input") || isTag(node, "textarea") || isTag(node, "select")
+	);
+}
+
 export function sameOriginDocument(win: Window) {
 	return Object.getPrototypeOf(win) === null ? null : win.document;
 }
@@ -45,7 +72,7 @@ export function composedParent(node: Node): Node | null {
 	if (isShadowRoot(node)) {
 		return node.host;
 	}
-	if (node instanceof HTMLFormElement) {
+	if (isElement(node) && node.localName === "form") {
 		return Reflect.get(Node.prototype, "parentNode", node);
 	}
 	return node.parentNode;

@@ -693,64 +693,88 @@ test("the timeline follows HTML input and button types when reading form actions
 	]);
 });
 
-test("a timeline honors blocked ancestors added out of order and expires the entire subtree on removal", () => {
-	const change = (
-		data: Partial<MutationData> & { source: 0 }
-	): ReplayEvent => ({
+function mutation(data: Partial<MutationData>, timestamp = 101): ReplayEvent {
+	return {
 		type: 3,
-		timestamp: 101,
-		data: { adds: [], removes: [], texts: [], attributes: [], ...data },
+		timestamp,
+		data: {
+			source: 0,
+			adds: [],
+			removes: [],
+			texts: [],
+			attributes: [],
+			...data,
+		},
+	};
+}
+
+test("cyclic notice ancestry rejects the recording instead of guessing visibility", () => {
+	const loop = mutation({
+		adds: [1, 2].map((id) => ({
+			parentId: 3 - id,
+			nextId: null,
+			node: {
+				type: 2,
+				tagName: "div",
+				id,
+				attributes: { role: "status", "data-replay-label": "pending" },
+				childNodes: [],
+			},
+		})),
 	});
+	expect(() =>
+		Array.from(extractTimeline([loop], { includeNotices: true }))
+	).toThrow(TypeError);
+});
+
+test("a timeline honors blocked ancestors added out of order and expires the entire subtree on removal", () => {
 	const action: ReplayEvent = {
 		type: 3,
 		timestamp: 101,
 		data: { source: 2, type: 2, id: 3 },
 	};
-	const trace = [
-		...extractTimeline([
-			snapshot({ type: 0, id: 1, childNodes: [] }),
-			change({
-				source: 0,
-				adds: [
-					{
-						parentId: 2,
-						nextId: null,
-						node: {
-							id: 3,
-							type: 2,
-							tagName: "button",
-							attributes: { "data-replay-label": "public" },
-							childNodes: [],
-						},
+	const events = [
+		snapshot({ type: 0, id: 1, childNodes: [] }),
+		mutation({
+			adds: [
+				{
+					parentId: 2,
+					nextId: null,
+					node: {
+						id: 3,
+						type: 2,
+						tagName: "button",
+						attributes: { role: "status", "data-replay-label": "public" },
+						childNodes: [],
 					},
-					{
-						parentId: 1,
-						nextId: null,
-						node: {
-							id: 2,
-							type: 2,
-							tagName: "div",
-							attributes: { class: "container rr-block" },
-							childNodes: [],
-						},
+				},
+				{
+					parentId: 1,
+					nextId: null,
+					node: {
+						id: 2,
+						type: 2,
+						tagName: "div",
+						attributes: { class: "container rr-block" },
+						childNodes: [],
 					},
-				],
-			}),
-			action,
-			change({
-				source: 0,
-				attributes: [{ id: 2, attributes: { class: null } }],
-			}),
-			action,
-			change({
-				source: 0,
-				attributes: [{ id: 2, attributes: { "data-replay-block": "" } }],
-			}),
-			action,
-			change({ source: 0, removes: [{ id: 2, parentId: 1 }] }),
-			action,
-		]),
+				},
+			],
+		}),
+		action,
+		mutation({
+			attributes: [{ id: 2, attributes: { class: null } }],
+		}),
+		action,
+		mutation({
+			attributes: [{ id: 2, attributes: { "data-replay-block": "" } }],
+		}),
+		action,
+		mutation({ removes: [{ id: 2, parentId: 1 }] }),
+		action,
 	];
+	const trace = [...extractTimeline(events, { includeNotices: true })];
+	expect(trace.some((e) => e.kind === "changes" && e.notices)).toBe(false);
 	expect(
 		trace
 			.filter((e) => e.kind === "click")
@@ -761,54 +785,66 @@ test("a timeline honors blocked ancestors added out of order and expires the ent
 	]);
 });
 
-test("a frame navigation retires the previous document's action targets", () => {
-	const attach = (id: number, label: string): ReplayEvent => ({
-		type: 3,
-		timestamp: 100 + id,
-		data: {
-			source: 0,
-			isAttachIframe: true,
-			texts: [],
-			attributes: [],
-			removes: [],
-			adds: [
-				{
-					parentId: 2,
-					nextId: null,
-					node: {
-						id,
-						type: 0,
-						childNodes: [
-							{
-								type: 2,
-								id: id + 1,
-								tagName: "button",
-								attributes: { "data-replay-label": label },
-								childNodes: [],
-							},
-						],
+test("frame navigation drops stale targets and keeps parent labels and notices out", () => {
+	const attach = (id: number, label?: string) =>
+		mutation(
+			{
+				isAttachIframe: true,
+				adds: [
+					{
+						parentId: 2,
+						nextId: null,
+						node: {
+							id,
+							type: 0,
+							childNodes: [
+								{
+									type: 2,
+									id: id + 1,
+									tagName: "button",
+									attributes: label ? { "data-replay-label": label } : {},
+									childNodes: [],
+								},
+							],
+						},
 					},
-				},
-			],
-		},
-	});
+				],
+			},
+			100 + id
+		);
 	const click = (id: number): ReplayEvent => ({
 		type: 3,
 		timestamp: 110,
 		data: { source: 2, type: 2, id },
 	});
 	const events = [
-		snapshot({ type: 2, id: 2, tagName: "iframe", childNodes: [] }),
+		snapshot({
+			type: 2,
+			tagName: "label",
+			id: 1,
+			attributes: { role: "status", "data-replay-label": "stale" },
+			childNodes: [
+				{ type: 2, id: 2, tagName: "iframe", attributes: {}, childNodes: [] },
+			],
+		}),
 		attach(3, "authorize"),
 		click(4),
 		attach(11, "confirm"),
 		click(4),
 		click(12),
+		attach(15),
+		click(16),
 	];
-	const labels = [...extractTimeline(events)].flatMap((event) =>
+	const trace = [...extractTimeline(events, { includeNotices: true })];
+	expect(trace.some((e) => e.kind === "changes" && e.notices)).toBe(false);
+	expect(trace.at(-1)).toMatchObject({
+		kind: "click",
+		target: { tag: "button" },
+	});
+	const labels = trace.flatMap((event) =>
 		event.kind === "click" ? [event.target?.label] : []
 	);
-	expect(labels).toEqual(["authorize", undefined, "confirm"]);
+	expect(labels).toEqual(["authorize", undefined, "confirm", undefined]);
 });
 
 test("archived motion uses per-point offsets, preserves the action clock and stays opt-in", () => {

@@ -321,6 +321,16 @@ const signal = named(
 			removed: count,
 			text: count,
 			attributes: count,
+			notices: T.Optional(
+				T.Array(
+					object({
+						nodeId: id,
+						role: values("alert", "status"),
+						label: T.String({ minLength: 1 }),
+					}),
+					{ minItems: 1 }
+				)
+			),
 		}),
 		object({ ...form, kind: values("submit", "reset") }),
 		object({

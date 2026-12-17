@@ -1,6 +1,8 @@
 import {
 	isElement,
+	isElementTarget,
 	isShadowRoot,
+	isTag,
 	hasAncestor,
 	incrementalEvent,
 	BLOCKED,
@@ -155,13 +157,10 @@ function styleChange(
 export const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
 
 export function isStyleElement(
-	target: EventTarget | null,
-	win: typeof window | null
+	target: EventTarget | null
 ): target is HTMLStyleElement | SVGStyleElement {
 	return (
-		!!win &&
-		(target instanceof win.HTMLStyleElement ||
-			target instanceof win.SVGStyleElement)
+		isElementTarget(target) && target.localName === "style" && "sheet" in target
 	);
 }
 
@@ -212,6 +211,10 @@ interface Observers {
 	interactions?: typeof observeInteractions;
 	styles?: ReturnType<typeof styleObserver>;
 	frames?: typeof frameConnections;
+	current?: {
+		idFor: (node: Node) => number | undefined;
+		emit: (event: ReplayEvent) => void;
+	};
 }
 
 export function startRecording(
@@ -372,16 +375,16 @@ function observeDocument(
 	function flushScrolls() {
 		layout?.disconnect();
 		initialScrolls.clear();
-		for (const [id, node] of pendingScrolls) {
+		pendingScrolls.forEach((node, id) => {
 			if (!node.isConnected || ids.get(node) !== id) {
-				continue;
+				return;
 			}
 			const { scrollLeft: x, scrollTop: y } = node;
 			if ((x || y) && idFor(node) === id) {
 				emit(incrementalEvent({ source: SOURCE_SCROLL, id, x, y }));
 				initialScrolls.set(id, { x, y });
 			}
-		}
+		});
 		pendingScrolls.clear();
 	}
 	const frames = config.recordIframes
@@ -444,7 +447,7 @@ function observeDocument(
 			if (CSS_IMPORT.test(value)) {
 				const owner = node.parentElement;
 				const win = owner?.ownerDocument.defaultView;
-				if (!win || !isStyleElement(owner, win)) {
+				if (!win || !isStyleElement(owner)) {
 					return "";
 				}
 				let sheet = owner.sheet;
@@ -553,65 +556,66 @@ function observeDocument(
 				attrs.rr_open_mode = dialogMode(node);
 			}
 		}
-		const win = node.ownerDocument.defaultView;
-		if (win) {
-			if (
-				config.recordInputs === false &&
-				(tagName === "input" || tagName === "textarea" || tagName === "select")
-			) {
-				delete attrs.value;
-				delete attrs.checked;
-			} else if (tagName === "input" && node instanceof win.HTMLInputElement) {
-				attrs.value = node.value;
-				if (node.checked) {
-					attrs.checked = true;
-				} else {
+		switch (tagName) {
+			case "input":
+			case "textarea":
+			case "select":
+				if (config.recordInputs === false) {
+					delete attrs.value;
 					delete attrs.checked;
+				} else if (isTag(node, "input")) {
+					attrs.value = node.value;
+					if (node.checked) {
+						attrs.checked = true;
+					} else {
+						delete attrs.checked;
+					}
+				} else if (isTag(node, "textarea")) {
+					attrs.value = node.value;
 				}
-			} else if (
-				tagName === "textarea" &&
-				node instanceof win.HTMLTextAreaElement
-			) {
-				attrs.value = node.value;
-			} else if (
-				(tagName === "video" || tagName === "audio") &&
-				observers.interactions &&
-				config.recordMedia !== false &&
-				node instanceof win.HTMLMediaElement
-			) {
-				if (!node.paused) {
-					attrs.rr_mediaState = "played";
-				}
-				if (node.currentTime) {
-					attrs.rr_mediaCurrentTime = node.currentTime;
-				}
-				if (node.playbackRate !== 1) {
-					attrs.rr_mediaPlaybackRate = node.playbackRate;
-				}
-				if (node.volume !== 1) {
-					attrs.rr_mediaVolume = node.volume;
-				}
-			} else if (
-				((tagName === "link" && node instanceof win.HTMLLinkElement) ||
-					(tagName === "style" && isStyleElement(node, win))) &&
-				node.sheet &&
-				(tagName === "link" || needsSheet(node, node.sheet))
-			) {
-				const css = sheetText(node.sheet, config.maskPath);
-				if (css !== undefined) {
-					attrs._cssText = css;
-					if (tagName === "style") {
-						observers.styles?.edited.add(node);
-						return result;
+				break;
+			case "video":
+			case "audio":
+				if (
+					observers.interactions &&
+					config.recordMedia !== false &&
+					isTag(node, tagName)
+				) {
+					if (!node.paused) {
+						attrs.rr_mediaState = "played";
+					}
+					if (node.currentTime) {
+						attrs.rr_mediaCurrentTime = node.currentTime;
+					}
+					if (node.playbackRate !== 1) {
+						attrs.rr_mediaPlaybackRate = node.playbackRate;
+					}
+					if (node.volume !== 1) {
+						attrs.rr_mediaVolume = node.volume;
 					}
 				}
-			} else if (
-				frames &&
-				tagName === "iframe" &&
-				node instanceof win.HTMLIFrameElement
-			) {
-				afterCapture.push(() => frames.watchFrame(node));
-			}
+				break;
+			case "link":
+			case "style":
+				if (
+					(isTag(node, "link") || isStyleElement(node)) &&
+					node.sheet &&
+					(tagName === "link" || needsSheet(node, node.sheet))
+				) {
+					const css = sheetText(node.sheet, config.maskPath);
+					if (css !== undefined) {
+						attrs._cssText = css;
+						if (tagName === "style") {
+							observers.styles?.edited.add(node);
+							return result;
+						}
+					}
+				}
+				break;
+			case "iframe":
+				if (frames && isTag(node, tagName)) {
+					afterCapture.push(() => frames.watchFrame(node));
+				}
 		}
 		if (inserted && layout && !document.hidden) {
 			if (!pendingScrolls.size) {
@@ -914,6 +918,20 @@ function observeDocument(
 			}
 		}
 	}
+	function flushTarget(node: Node, doc: Document) {
+		let scope: Root = doc;
+		if (roots.size > 1) {
+			const root = Node.prototype.getRootNode.call(node);
+			if (isShadowRoot(root)) {
+				flushTarget(root.host, doc);
+				scope = root;
+			}
+		}
+		const records = roots.get(scope)?.observer.takeRecords();
+		if (records?.length) {
+			recordMutations(records, doc);
+		}
+	}
 	function watch(root: Root) {
 		if (roots.has(root) || signal.aborted) {
 			return;
@@ -941,10 +959,34 @@ function observeDocument(
 		});
 		const watched: WatchedRoot = { controller, observer };
 		roots.set(root, watched);
+		let replacement: Observers["current"];
 		watched.flushInteractions = observers.interactions?.(
 			root,
-			config.active ? (node) => (active() ? idFor(node) : undefined) : idFor,
-			emit,
+			(node, flushChanges) => {
+				if (local.aborted || (config.active && !active())) {
+					return;
+				}
+				if (flushChanges && node.isConnected) {
+					try {
+						flushTarget(node, node.ownerDocument ?? doc);
+						if (signal.aborted) {
+							replacement = observers.current;
+							return replacement?.idFor(node);
+						}
+					} catch (error) {
+						fail(error);
+						return;
+					}
+				}
+				return local.aborted ? undefined : idFor(node);
+			},
+			(event) => {
+				if (!local.aborted) {
+					emit(event);
+				} else {
+					replacement?.emit(event);
+				}
+			},
 			local,
 			config
 		);
@@ -981,9 +1023,11 @@ function observeDocument(
 		}
 		styles.get(doc)?.watch(root, local);
 	}
+	observers.current = { idFor, emit };
 	signal.addEventListener(
 		"abort",
 		() => {
+			observers.current = undefined;
 			layout?.disconnect();
 			pendingScrolls.clear();
 			for (const { controller } of roots.values()) {

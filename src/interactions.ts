@@ -1,5 +1,12 @@
 import type { Movement } from "./actions";
-import { incrementalEvent, observeSetter } from "./observers";
+import {
+	incrementalEvent,
+	isElement,
+	isField,
+	isNode,
+	isTag,
+	observeSetter,
+} from "./observers";
 import {
 	MEDIA_PAUSE,
 	MEDIA_PLAY,
@@ -105,7 +112,7 @@ interface PointerSample {
 interface Capture {
 	view: Window & typeof globalThis;
 	options: AddEventListenerOptions & { signal: AbortSignal };
-	idFor: (node: Node) => number | undefined;
+	idFor: (node: Node, flushChanges?: boolean) => number | undefined;
 	send: (data: IncrementalData, target?: Node, trusted?: boolean) => void;
 	motion?: ReturnType<typeof batchMotion>;
 }
@@ -135,30 +142,19 @@ function observeInputs(
 	const lastInput = new WeakMap<Element, InputData>();
 	let pending: HTMLInputElement | HTMLTextAreaElement | undefined;
 	const input = (target: object, userTriggered = false) => {
-		const field =
-			target instanceof view.HTMLOptionElement
-				? target.closest("select")
-				: target;
+		const field = isTag(target, "option") ? target.closest("select") : target;
 		if (field === pending) {
 			pending = undefined;
 		}
-		if (
-			!(
-				field instanceof view.HTMLInputElement ||
-				field instanceof view.HTMLTextAreaElement ||
-				field instanceof view.HTMLSelectElement
-			) ||
-			field.classList.contains("rr-ignore")
-		) {
+		if (!isField(field) || field.classList.contains("rr-ignore")) {
 			return;
 		}
-		const id = idFor(field);
+		const id = idFor(field, true);
 		if (id === undefined || id < 0) {
 			return;
 		}
-		const text =
-			field instanceof view.HTMLSelectElement ? "" : maskInput(field.value);
-		const isChecked = field instanceof view.HTMLInputElement && field.checked;
+		const text = isTag(field, "select") ? "" : maskInput(field.value);
+		const isChecked = isTag(field, "input") && field.checked;
 		const last = lastInput.get(field);
 		if (
 			last?.id === id &&
@@ -188,13 +184,23 @@ function observeInputs(
 		flushOnHide(view, options, commit);
 	}
 	root.addEventListener(
+		"focus",
+		(event) => {
+			const field = event.composedPath()[0];
+			if (isField(field)) {
+				lastInput.delete(field);
+			}
+		},
+		options
+	);
+	root.addEventListener(
 		"input",
 		(event) => {
 			const field = event.composedPath()[0];
 			if (
 				event.isTrusted &&
-				(field instanceof view.HTMLTextAreaElement ||
-					(field instanceof view.HTMLInputElement && field.type !== "radio")) &&
+				(isTag(field, "textarea") ||
+					(isTag(field, "input") && field.type !== "radio")) &&
 				field.getRootNode() === root
 			) {
 				if (onChange) {
@@ -225,7 +231,7 @@ function observeInputs(
 	root.addEventListener(
 		"reset",
 		(event) => {
-			if (event.target instanceof view.HTMLFormElement) {
+			if (isTag(event.target, "form")) {
 				if (!resets.size) {
 					queueMicrotask(flushResets);
 				}
@@ -238,7 +244,7 @@ function observeInputs(
 		"change",
 		(event) => {
 			const field = event.composedPath()[0];
-			if (field instanceof view.Element && field.getRootNode() === root) {
+			if (isNode(field) && field.getRootNode() === root) {
 				input(field, event.isTrusted);
 			}
 		},
@@ -335,10 +341,10 @@ function observePointer(
 	const doc = view.document;
 	const targetNode = (event: Event) => {
 		const target = event.composedPath()[0];
-		if (target instanceof view.HTMLOptionElement) {
+		if (isTag(target, "option")) {
 			return target.closest("select");
 		}
-		return target instanceof view.Node ? target : null;
+		return isNode(target) ? target : null;
 	};
 	const movement =
 		motion ??
@@ -359,7 +365,7 @@ function observePointer(
 			(event) => {
 				movement.flush();
 				const target = targetNode(event);
-				const id = target ? idFor(target) : undefined;
+				const id = target ? idFor(target, true) : undefined;
 				if (
 					!target ||
 					id === undefined ||
@@ -468,7 +474,7 @@ function observeSelection({ view, options, idFor, send }: Capture) {
 
 export function observeInteractions(
 	root: Document | ShadowRoot,
-	idFor: (node: Node) => number | undefined,
+	idFor: Capture["idFor"],
 	emit: (event: ReplayEvent) => void,
 	signal: AbortSignal,
 	config: RecordOptions
@@ -479,11 +485,8 @@ export function observeInteractions(
 		return;
 	}
 	const options = { capture: true, passive: true, signal };
-	const send = (data: IncrementalData, timestamp?: number) => {
-		if (!signal.aborted) {
-			emit(incrementalEvent(data, timestamp));
-		}
-	};
+	const send = (data: IncrementalData, timestamp?: number) =>
+		emit(incrementalEvent(data, timestamp));
 
 	const capture: Capture = {
 		view,
@@ -539,7 +542,7 @@ export function observeActivity(
 						},
 						target
 					);
-				} else if (target instanceof view.Element) {
+				} else if (isElement(target)) {
 					send(
 						{
 							source: SOURCE_SCROLL,
@@ -557,7 +560,7 @@ export function observeActivity(
 		root.addEventListener(
 			"scroll",
 			(event) => {
-				if (event.target instanceof view.Node) {
+				if (isNode(event.target)) {
 					pending.add(event.target);
 					scroll.schedule();
 				}
@@ -571,7 +574,7 @@ export function observeActivity(
 				name,
 				(event) => {
 					const target = event.target;
-					if (!(target instanceof view.HTMLMediaElement)) {
+					if (!isTag(target, "video") && !isTag(target, "audio")) {
 						return;
 					}
 					const id = idFor(target);

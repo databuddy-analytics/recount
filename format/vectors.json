@@ -370,11 +370,38 @@
           "offsetMs": 5,
           "x": 10,
           "y": 5
+        },
+        {
+          "kind": "changes",
+          "index": 2,
+          "offsetMs": 10,
+          "added": 1,
+          "removed": 0,
+          "text": 0,
+          "attributes": 0,
+          "notices": [{ "role": "alert", "label": "quantity-unavailable", "nodeId": 9 }]
         }
       ]
     }
   ],
   "malformed": [
+    {
+      "name": "Notice with page text",
+      "wire": {
+        "kind": "timeline",
+        "events": [
+          {
+            "kind": "changes",
+            "offsetMs": 10,
+            "added": 1,
+            "removed": 0,
+            "text": 0,
+            "attributes": 0,
+            "notices": [{ "role": "status", "label": "done", "nodeId": 3, "text": "private" }]
+          }
+        ]
+      }
+    },
     {
       "name": "Touch point missing its offset",
       "wire": { "kind": "replay", "events": [[10, 6, [[2, 5, 7]]]] }

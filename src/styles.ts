@@ -7,7 +7,12 @@ import {
 	sheetText,
 } from "./capture";
 import type { IncrementalData, ReplayEvent } from "./events";
-import { incrementalEvent, observeMethod, observeSetter } from "./observers";
+import {
+	incrementalEvent,
+	isTag,
+	observeMethod,
+	observeSetter,
+} from "./observers";
 import { cleanStyleUrls, type MaskPath } from "./privacy";
 
 type RulePatch = Pick<
@@ -199,7 +204,7 @@ function observeStyles(
 	}
 	function syncText(node: Node | null) {
 		if (
-			isStyleElement(node, win) &&
+			isStyleElement(node) &&
 			(edited.has(node) || CSS_IMPORT.test(node.textContent ?? ""))
 		) {
 			queueSheetChange(node.sheet);
@@ -214,8 +219,8 @@ function observeStyles(
 		}
 		const loaded = ({ target }: Event) => {
 			if (
-				target instanceof win.HTMLLinkElement ||
-				(isStyleElement(target, win) &&
+				isTag(target, "link") ||
+				(isStyleElement(target) &&
 					target.sheet &&
 					Array.prototype.some.call(target.sheet.cssRules, isImportRule))
 			) {

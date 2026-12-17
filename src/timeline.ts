@@ -35,6 +35,13 @@ import { cleanReplayUrl, type MaskPath } from "./privacy";
 export interface TimelineOptions {
 	maskPath?: MaskPath;
 	recordMovement?: boolean;
+	includeNotices?: boolean;
+}
+
+interface Notice {
+	nodeId: number;
+	role: "alert" | "status";
+	label: string;
 }
 
 export interface ActionTarget {
@@ -65,6 +72,7 @@ const fields = new Set(
 const attributes = [
 	"role",
 	"type",
+	"for",
 	"data-replay-label",
 	"disabled",
 	"aria-disabled",
@@ -76,7 +84,8 @@ const targetAttributes: ReadonlySet<string> = new Set(attributes);
 
 export function describeTarget(
 	name: string,
-	read: (name: Attribute) => unknown
+	read: (name: Attribute) => unknown,
+	wrappingLabel: () => unknown
 ): ActionTarget {
 	const tag = tags.has(name) ? name : "element";
 	const target: ActionTarget = { tag };
@@ -94,7 +103,16 @@ export function describeTarget(
 			target.type = fields.has(type) ? type : "text";
 		}
 	}
-	const label = read("data-replay-label");
+	let label = read("data-replay-label");
+	if (
+		label == null &&
+		(tag === "input" ||
+			tag === "select" ||
+			tag === "textarea" ||
+			tag === "button")
+	) {
+		label = wrappingLabel();
+	}
 	if (
 		tag !== "option" &&
 		role !== "option" &&
@@ -168,6 +186,7 @@ export type Signal =
 			removed: number;
 			text: number;
 			attributes: number;
+			notices?: Notice[];
 	  }
 	| (Targeted<"submit" | "reset"> & { userTriggered: boolean })
 	| (Targeted<"invalid"> & {
@@ -254,6 +273,7 @@ export function movement(
 
 interface Entry {
 	parent?: Entry;
+	shadow?: boolean;
 	children?: Set<number>;
 	name?: string | null;
 	attrs?: Record<string, unknown>;
@@ -261,8 +281,33 @@ interface Entry {
 	blockClass?: boolean;
 }
 
-function targetIndex() {
+function wrappingLabel(entry: Entry) {
+	for (
+		let node = entry;
+		!node.shadow && node.parent?.name;
+		node = node.parent
+	) {
+		if (node.parent.name === "label") {
+			const attrs = node.parent.attrs;
+			return attrs?.for == null ? attrs?.["data-replay-label"] : undefined;
+		}
+	}
+	return;
+}
+
+function hidesNotices({ name, attrs }: Entry) {
+	return (
+		attrs?.hidden != null ||
+		attrs?.["aria-hidden"] === "true" ||
+		(name === "dialog" && attrs?.open == null)
+	);
+}
+
+function targetIndex(includeNotices?: boolean) {
 	const nodes = new Map<number, Entry>();
+	const pending = includeNotices
+		? { changed: new Set<number>(), revealed: new Set<number>() }
+		: undefined;
 
 	function entryFor(id: number) {
 		let entry = nodes.get(id);
@@ -275,19 +320,19 @@ function targetIndex() {
 
 	function remove(id: number) {
 		nodes.get(id)?.parent?.children?.delete(id);
-		const pending = [id];
-		for (let key = pending.pop(); key !== undefined; key = pending.pop()) {
+		const stack = [id];
+		for (let key = stack.pop(); key !== undefined; key = stack.pop()) {
 			const children = nodes.get(key)?.children;
 			nodes.delete(key);
 			if (children) {
 				for (const child of children) {
-					pending.push(child);
+					stack.push(child);
 				}
 			}
 		}
 	}
 
-	function update(id: number, changes: Record<string, unknown>) {
+	function update(id: number, changes: Record<string, unknown>, live = true) {
 		const node = nodes.get(id);
 		if (!node) {
 			return;
@@ -298,8 +343,31 @@ function targetIndex() {
 				node.blocked = value != null;
 			} else if (name === "class") {
 				node.blockClass = typeof value === "string" && BLOCK_CLASS.test(value);
+			} else if (
+				pending &&
+				(name === "hidden" ||
+					name === "aria-hidden" ||
+					(name === "open" && node.name === "dialog"))
+			) {
+				const wasHidden = live && hidesNotices(node);
+				node.attrs ??= {};
+				node.attrs[name] =
+					name === "aria-hidden" && typeof value === "string"
+						? value.toLowerCase()
+						: value;
+				if (wasHidden && !hidesNotices(node)) {
+					pending.revealed.add(id);
+				}
 			} else if (targetAttributes.has(name)) {
 				node.attrs ??= {};
+				if (
+					live &&
+					pending &&
+					(name === "role" || name === "data-replay-label") &&
+					node.attrs[name] !== value
+				) {
+					pending.changed.add(id);
+				}
 				node.attrs[name] = value;
 			}
 		}
@@ -317,8 +385,8 @@ function targetIndex() {
 				}
 			}
 		}
-		const pending = [{ node, parent }];
-		for (let next = pending.pop(); next; next = pending.pop()) {
+		const stack = [{ node, parent }];
+		for (let next = stack.pop(); next; next = stack.pop()) {
 			const { node: child, parent: owner } = next;
 			let entry = entryFor(child.id);
 			if (entry.name !== undefined) {
@@ -326,40 +394,104 @@ function targetIndex() {
 				entry = entryFor(child.id);
 			}
 			entry.parent = owner;
+			if (child.isShadow) {
+				entry.shadow = true;
+			}
 			entry.name = child.type === NODE_ELEMENT ? child.tagName : null;
 			if (owner) {
 				(owner.children ??= new Set()).add(child.id);
 			}
 			if (child.type === NODE_ELEMENT && child.attributes) {
-				update(child.id, child.attributes);
+				update(
+					child.id,
+					child.attributes,
+					parentId !== undefined && node.type !== NODE_DOCUMENT
+				);
 			}
 			for (const item of child.childNodes) {
 				if ("childNodes" in item) {
-					pending.push({ node: item, parent: entry });
+					stack.push({ node: item, parent: entry });
 				}
 			}
 		}
 	}
 
 	function describe(entry: Entry) {
-		return entry.name
-			? describeTarget(entry.name, (key) => entry.attrs?.[key])
-			: undefined;
+		if (!entry.name) {
+			return;
+		}
+		return describeTarget(
+			entry.name,
+			(key) => entry.attrs?.[key],
+			() => wrappingLabel(entry)
+		);
 	}
-	function resolve(id: number) {
-		const start = nodes.get(id);
+
+	function blocked(start: Entry | undefined, visibility?: Map<Entry, boolean>) {
+		const path: Entry[] | undefined = visibility && [];
 		let depth = 0;
+		let excluded = false;
 		for (let entry = start; entry; entry = entry.parent) {
 			if (++depth > nodes.size) {
 				throw new TypeError("Cyclic recording hierarchy");
 			}
-			if (entry.blocked || entry.blockClass) {
-				return null;
+			const known = visibility?.get(entry);
+			if (known !== undefined) {
+				excluded = known;
+				break;
+			}
+			path?.push(entry);
+			if (
+				entry.blocked ||
+				entry.blockClass ||
+				(visibility && hidesNotices(entry))
+			) {
+				excluded = true;
+				break;
 			}
 		}
-		return nearestControl(start, (entry) => entry.parent, describe);
+		path?.forEach((entry) => visibility?.set(entry, excluded));
+		return excluded;
 	}
-	return { add, remove, update, resolve };
+	function resolve(id: number) {
+		const start = nodes.get(id);
+		return blocked(start)
+			? null
+			: nearestControl(start, (entry) => entry.parent, describe);
+	}
+	function notices() {
+		if (!pending) {
+			return;
+		}
+		const { changed, revealed } = pending;
+		for (const id of revealed) {
+			changed.add(id);
+			nodes.get(id)?.children?.forEach((child) => revealed.add(child));
+		}
+		revealed.clear();
+		if (!changed.size) {
+			return;
+		}
+		const result: Notice[] = [];
+		const visibility = new Map<Entry, boolean>();
+		for (const nodeId of changed) {
+			const node = nodes.get(nodeId);
+			const role = node?.attrs?.role;
+			const label = node?.attrs?.["data-replay-label"];
+			if (
+				(role === "alert" || role === "status") &&
+				typeof label === "string" &&
+				label &&
+				node?.name !== "option" &&
+				!blocked(node, visibility)
+			) {
+				result.push({ nodeId, role, label });
+			}
+		}
+		changed.clear();
+		return result.length ? result : undefined;
+	}
+	return { add, remove, update, resolve, notices };
 }
 
 export function* extractTimeline(
@@ -367,7 +499,7 @@ export function* extractTimeline(
 	options: TimelineOptions = {}
 ): Generator<TimelineEvent & { index: number }> {
 	const clock = replayClock();
-	let targets = targetIndex();
+	let targets = targetIndex(options.includeNotices);
 	let index = -1;
 	for (const event of events) {
 		index++;
@@ -385,7 +517,7 @@ export function* extractTimeline(
 			continue;
 		}
 		if (event.type === EVENT_FULL_SNAPSHOT) {
-			targets = targetIndex();
+			targets = targetIndex(options.includeNotices);
 			targets.add(event.data.node);
 			yield { index, offsetMs, kind: "snapshot" };
 			continue;
@@ -405,7 +537,7 @@ export function* extractTimeline(
 			for (const { id, attributes } of data.attributes) {
 				targets.update(id, attributes);
 			}
-			yield {
+			const change: TimelineEvent & { index: number } = {
 				index,
 				offsetMs,
 				kind: "changes",
@@ -414,6 +546,11 @@ export function* extractTimeline(
 				text: data.texts.length,
 				attributes: data.attributes.length,
 			};
+			const notices = targets.notices();
+			if (notices) {
+				change.notices = notices;
+			}
+			yield change;
 			continue;
 		}
 

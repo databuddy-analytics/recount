@@ -370,6 +370,34 @@ export function createReplayRenderer(
 		}
 	}
 
+	const numberFields = new WeakMap<
+		Element,
+		{ hint: string | null; edited?: string }
+	>();
+	function displayNumberMask(el: Element, edited?: string) {
+		let field = numberFields.get(el);
+		if (el.getAttribute("type")?.toLowerCase() !== "number") {
+			if (field) {
+				setAttribute(el, "placeholder", field.hint);
+				numberFields.delete(el);
+			}
+			return;
+		}
+		if (!field) {
+			field = { hint: el.getAttribute("placeholder") };
+			numberFields.set(el, field);
+		}
+		if (edited !== undefined) {
+			field.edited = edited;
+		}
+		const value = field.edited ?? el.getAttribute("value");
+		setAttribute(
+			el,
+			"placeholder",
+			value && /^\*+$/.test(value) ? value : field.hint
+		);
+	}
+
 	function setAttributes(
 		el: Element,
 		attrs: Attributes | AttributeMutation["attributes"]
@@ -383,6 +411,16 @@ export function createReplayRenderer(
 				continue;
 			}
 			setAttribute(el, name, value);
+		}
+		if (
+			el.localName === "input" &&
+			("value" in attrs || "type" in attrs || "placeholder" in attrs)
+		) {
+			const state = numberFields.get(el);
+			if (state && "placeholder" in attrs) {
+				state.hint = el.getAttribute("placeholder");
+			}
+			displayNumberMask(el);
 		}
 		if (field) {
 			el.setAttribute("autocomplete", "off");
@@ -828,6 +866,9 @@ export function createReplayRenderer(
 					return;
 				}
 				if (el instanceof win.HTMLInputElement) {
+					if (el.type === "number") {
+						displayNumberMask(el, change.text);
+					}
 					if (el.type !== "file") {
 						el.value = change.text;
 					}
