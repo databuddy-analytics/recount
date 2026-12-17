@@ -74,6 +74,17 @@ test("actions keep the player clock and source indexes without exposing recorded
 		{ index: 6, offsetMs: 130, kind: "play", nodeId: 14 },
 	]);
 	expect([...replayActions([])]).toEqual([]);
+	let chunks = 0;
+	function* readChunks() {
+		for (let i = 0; i < events.length; i += 2) {
+			chunks++;
+			yield* decodeReplay(encodeReplay(events.slice(i, i + 2)));
+		}
+	}
+	const stream = replayActions(readChunks());
+	expect(stream.next().value).toEqual(actions[0]);
+	expect(chunks).toBe(2);
+	expect([...stream]).toEqual(actions.slice(1));
 });
 
 function sampleEvents(): ReplayEvent[] {

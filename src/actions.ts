@@ -130,10 +130,12 @@ export function replayClock() {
 }
 
 export function* replayActions(
-	events: readonly ReplayEvent[]
+	events: Iterable<ReplayEvent>
 ): Generator<ReplayAction> {
 	const clock = replayClock();
-	for (const [index, event] of events.entries()) {
+	let index = -1;
+	for (const event of events) {
+		index++;
 		const offsetMs = clock.advance(event);
 		if (event.type !== EVENT_INCREMENTAL_SNAPSHOT) {
 			continue;
