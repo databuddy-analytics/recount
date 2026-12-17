@@ -90,7 +90,7 @@ const STYLE_ATTRIBUTES = new Set([
 	"stroke",
 	"style",
 ]);
-const LOCAL_RESOURCE = /^#[a-zA-Z_][\w.:-]*$/;
+const LOCAL_RESOURCE = /^#[a-zA-Z_:][\w.:-]*$/;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
 const CSS_RESOURCE = /(?:url|image-set)\(|\\[a-z\d-]/i;

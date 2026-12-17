@@ -72,7 +72,7 @@ function observeForms(
 	controlFor: (node: Node) => ActionTarget | undefined,
 	send: (event: Signal) => void
 ) {
-	let editing: { nodeId: number; target?: ActionTarget } | undefined;
+	let editing: { nodeId: number; label?: string; context?: string } | undefined;
 	const forms = ["input", "change", "blur", "submit", "reset", "invalid"];
 	const watched = new WeakSet<ShadowRoot>();
 	function discover(event: Event) {
@@ -142,10 +142,13 @@ function observeForms(
 		const target = controlFor(field);
 		const duplicate =
 			editing?.nodeId === nodeId &&
-			editing.target?.label === target?.label &&
-			editing.target?.context === target?.context &&
+			editing.label === target?.label &&
+			editing.context === target?.context &&
 			(checked === undefined || event.type === "change");
-		editing = event.type === "input" ? { nodeId, target } : undefined;
+		editing =
+			event.type === "input"
+				? { nodeId, label: target?.label, context: target?.context }
+				: undefined;
 		if (duplicate) {
 			return;
 		}

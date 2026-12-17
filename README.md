@@ -10,11 +10,11 @@ npm install @databuddy/replay
 
 | Import from `@databuddy/replay` | What you get | Minified JS | Gzip |
 | --- | --- | ---: | ---: |
-| `/headless` → `recordHeadless` | Live actions, form validation and errors | 12,416 B | 5,145 B |
+| `/headless` → `recordHeadless` | Live actions, form validation and errors | 12,425 B | 5,152 B |
 | `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 9,660 B | 4,044 B |
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,103 B | 626 B |
-| `/record` → `record` | Snapshots, DOM changes and interactions | 32,413 B | 12,961 B |
-| `/dom` → `recordDOM` | Snapshots and DOM changes only | 19,407 B | 8,128 B |
+| `/record` → `record` | Snapshots, DOM changes and interactions | 32,414 B | 12,962 B |
+| `/dom` → `recordDOM` | Snapshots and DOM changes only | 19,408 B | 8,128 B |
 | `/player` → `createPlayer` | Sandboxed playback and seeking | 20,922 B | 8,636 B |
 
 ## Benchmarks
@@ -26,7 +26,7 @@ On a page with 1,000 products, Recount 1.1.0 started **3.22× faster** than rrwe
 ```text
                                      Minified        Gzip
 Recorder · 56.3% fewer bytes · 2.29×
-Recount  ██▊                         32,413 B    12,961 B
+Recount  ██▊                         32,414 B    12,962 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
 Player · 92.5% fewer bytes · 13.39×

@@ -6810,7 +6810,7 @@ test("SVG paint and split styles keep local references and drop URL credentials"
 		const states = [];
 		for (const mode of ["full", "dom", "off"]) {
 			document.body.innerHTML =
-				'<svg><rect fill="url(/users/42/paint.svg?private-fill#t)" filter="url(#local)"/></svg><p>Text</p>';
+				'<svg><rect fill="url(/users/42/paint.svg?private-fill#t)" filter="url(#:local:)"/></svg><p>Text</p>';
 			const rect = document.querySelector("rect");
 			if (!rect) throw Error("Missing paint");
 			const style = document.body.appendChild(document.createElement("style"));
@@ -6864,7 +6864,7 @@ test("SVG paint and split styles keep local references and drop URL credentials"
 	for (const state of results)
 		expect(state).toEqual({
 			private: false,
-			local: "url(#local)",
+			local: "url(#:local:)",
 			stroke: "url('https://shop.example.test/users/*/stroke')",
 			color: "rgb(0, 128, 0)",
 			padding: "7px",
@@ -6966,7 +6966,10 @@ test("a focused field reused across orders keeps each edit and its notice", asyn
 		window.checkoutEvents = [];
 		window.activityRecorder = window.replayApp.recordHeadless({
 			includeContext: true,
-			emit: (e) => window.timeline.push(e),
+			emit: (e) => {
+				if (e.kind === "input" && e.target) e.target.label = "redacted";
+				window.timeline.push(e);
+			},
 		});
 		window.checkoutRecorder = window.replayApp.record({
 			recordInputs: "change",
