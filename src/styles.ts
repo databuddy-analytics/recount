@@ -1,11 +1,5 @@
 import { SOURCE_ADOPTED_STYLE_SHEET, SOURCE_STYLE_SHEET_RULE } from "./codes";
-import {
-	CSS_IMPORT,
-	isImportRule,
-	isStyleElement,
-	rules,
-	sheetText,
-} from "./capture";
+import { isImportRule, isStyleElement, rules, sheetText } from "./capture";
 import type { IncrementalData, ReplayEvent } from "./events";
 import {
 	incrementalEvent,
@@ -211,16 +205,6 @@ function observeStyles(
 			beginEdit(sheet) && (!pending.has(sheet) || pending.get(sheet) === rule);
 		pending.set(sheet, single ? rule : undefined);
 	}
-	function syncText(node: Node | null) {
-		if (
-			isStyleElement(node) &&
-			(edited.has(node) || CSS_IMPORT.test(node.textContent ?? ""))
-		) {
-			queueSheetChange(node.sheet);
-			return true;
-		}
-		return false;
-	}
 	const hooks = new WeakMap<object, ReturnType<typeof observeAdoptions>>();
 	function observeAdoptions(proto: object) {
 		const controller = new AbortController();
@@ -354,5 +338,5 @@ function observeStyles(
 			);
 		}
 	}
-	return { watch, flush, syncText };
+	return { watch, flush, queueSheetChange };
 }

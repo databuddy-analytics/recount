@@ -73,7 +73,24 @@ const URL_ATTRIBUTES = new Set([
 	"src",
 	"xlink:href",
 ]);
-const LOCAL_RESOURCE = /^#[a-zA-Z_][\w.:-]*$/;
+const STYLE_ATTRIBUTES = new Set([
+	"clip-path",
+	"color-profile",
+	"cursor",
+	"fill",
+	"filter",
+	"marker",
+	"marker-end",
+	"marker-mid",
+	"marker-start",
+	"mask",
+	"offset-path",
+	"shape-inside",
+	"shape-outside",
+	"stroke",
+	"style",
+]);
+const LOCAL_RESOURCE = /^#[a-zA-Z_:][\w.:-]*$/;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
 const CSS_RESOURCE = /(?:url|image-set)\(|\\[a-z\d-]/i;
@@ -273,7 +290,7 @@ function cleanAttributes(
 					continue;
 				}
 				input[name] = cleanReplayUrl(value, maskPath, base);
-			} else if (key === "style") {
+			} else if (STYLE_ATTRIBUTES.has(key)) {
 				input[name] = cleanStyleUrls(value, maskPath, base);
 			}
 		} else if (key === "style" && value && typeof value === "object") {

@@ -154,7 +154,7 @@ function styleChange(
 	return changes;
 }
 
-export const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
+const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
 
 export function isStyleElement(
 	target: EventTarget | null
@@ -221,7 +221,7 @@ export function startRecording(
 ): Recorder {
 	let current: AbortController | undefined;
 	let stopped = false;
-	let drain: ((replacing?: boolean) => void) | undefined;
+	let drain: ((mode?: "snapshot" | "privacy") => void) | undefined;
 	const { signal } = config;
 	const active = recordingGuard(config, () => stopped, fail);
 	function disconnect() {
@@ -259,7 +259,7 @@ export function startRecording(
 				}
 				return;
 			}
-			drain?.(true);
+			drain?.(required === true ? "privacy" : "snapshot");
 			if (stopped) {
 				return;
 			}
@@ -315,6 +315,7 @@ function observeDocument(
 	if (layout) {
 		document.addEventListener("visibilitychange", flushScrolls, { signal });
 	}
+	let startup: ReplayEvent[] | undefined = [];
 	const emit = (
 		event: ReplayEvent,
 		base?: string,
@@ -345,7 +346,11 @@ function observeDocument(
 				maskPath: config.maskPath,
 			});
 			if (clean && !signal.aborted) {
-				config.emit(clean);
+				if (startup) {
+					startup.push(clean);
+				} else {
+					config.emit(clean);
+				}
 			}
 		} catch (error) {
 			fail(error);
@@ -429,17 +434,28 @@ function observeDocument(
 				? "visible"
 				: "masked";
 	type Policy = ReturnType<typeof textPolicy>;
-	function needsSheet(node: Element, sheet: CSSStyleSheet) {
-		if (
-			!node.firstChild ||
-			config.recordStyles === "live" ||
-			observers.styles?.edited.has(node)
-		) {
+	const inlineStyles = observers.styles?.edited ?? new WeakSet<Node>();
+	function wholeStyle(node: Element) {
+		return (
+			!!node.firstChild?.nextSibling ||
+			inlineStyles.has(node) ||
+			CSS_IMPORT.test(node.textContent ?? "")
+		);
+	}
+	function needsSheet(node: HTMLStyleElement | SVGStyleElement) {
+		if (wholeStyle(node)) {
+			return true;
+		}
+		const sheet = node.sheet;
+		if (!sheet) {
+			return false;
+		}
+		if (!node.firstChild || config.recordStyles === "live") {
 			return true;
 		}
 		const source = node.textContent ?? "";
 		if (!observers.styles || source.includes("@")) {
-			return CSS_IMPORT.test(source);
+			return false;
 		}
 		const count = sheet.cssRules.length;
 		let start = -1;
@@ -450,6 +466,22 @@ function observeDocument(
 			}
 		}
 		return false;
+	}
+	function styleContent(node: HTMLStyleElement | SVGStyleElement) {
+		if (node.sheet) {
+			return sheetText(node.sheet, config.maskPath) ?? "";
+		}
+		const source = node.textContent ?? "";
+		if (!CSS_IMPORT.test(source)) {
+			return cleanStyleUrls(source, config.maskPath, node.baseURI);
+		}
+		const win = node.ownerDocument.defaultView;
+		if (!win || !("replaceSync" in win.CSSStyleSheet.prototype)) {
+			return "";
+		}
+		const sheet = new win.CSSStyleSheet();
+		sheet.replaceSync(source);
+		return sheetText(sheet, config.maskPath) ?? "";
 	}
 	function serializeText(
 		node: Node,
@@ -462,21 +494,7 @@ function observeDocument(
 		}
 		if (parent === "style") {
 			if (CSS_IMPORT.test(value)) {
-				const owner = node.parentElement;
-				const win = owner?.ownerDocument.defaultView;
-				if (!win || !isStyleElement(owner)) {
-					return "";
-				}
-				let sheet = owner.sheet;
-				if (
-					!sheet &&
-					!observers.styles &&
-					"replaceSync" in win.CSSStyleSheet.prototype
-				) {
-					sheet = new win.CSSStyleSheet();
-					sheet.replaceSync(value);
-				}
-				return (sheet && sheetText(sheet, config.maskPath)) ?? "";
+				return "";
 			}
 			return cleanStyleUrls(value, config.maskPath, node.baseURI);
 		}
@@ -622,20 +640,18 @@ function observeDocument(
 				}
 				break;
 			case "link":
-			case "style":
-				if (
-					(isTag(node, "link") || isStyleElement(node)) &&
-					node.sheet &&
-					(tagName === "link" || needsSheet(node, node.sheet))
-				) {
+				if (isTag(node, "link") && node.sheet) {
 					const css = sheetText(node.sheet, config.maskPath);
 					if (css !== undefined) {
 						attrs._cssText = css;
-						if (tagName === "style") {
-							observers.styles?.edited.add(node);
-							return result;
-						}
 					}
+				}
+				break;
+			case "style":
+				if (isStyleElement(node) && needsSheet(node)) {
+					attrs._cssText = styleContent(node);
+					inlineStyles.add(node);
+					return result;
 				}
 				break;
 			case "iframe":
@@ -731,7 +747,11 @@ function observeDocument(
 			}
 		}
 	}
-	function recordMutations(records: MutationRecord[], doc: Document) {
+	function recordMutations(
+		records: MutationRecord[],
+		doc: Document,
+		replacing = false
+	) {
 		const ids = documents.get(doc);
 		if (!ids || signal.aborted || !active()) {
 			return;
@@ -755,6 +775,18 @@ function observeDocument(
 		const texts = new Map<Node, string | null>();
 		const changed = new Map<Element, Record<string, string | null>>();
 		const stylesheet = styles.get(doc);
+		let styleEdits: Set<HTMLStyleElement | SVGStyleElement> | undefined;
+		function captureStyle(owner: Node | null) {
+			if (!isStyleElement(owner) || !wholeStyle(owner)) {
+				return false;
+			}
+			if (stylesheet && owner.sheet) {
+				stylesheet.queueSheetChange(owner.sheet);
+			} else {
+				(styleEdits ??= new Set()).add(owner);
+			}
+			return true;
+		}
 		let relabeled: Set<Node> | undefined;
 		records.forEach((record) => {
 			const { target, attributeName: name } = record;
@@ -783,7 +815,7 @@ function observeDocument(
 					changed.set(target, attrs);
 				}
 			} else if (
-				stylesheet?.syncText(
+				captureStyle(
 					record.type === "characterData" ? target.parentNode : target
 				)
 			) {
@@ -872,7 +904,9 @@ function observeDocument(
 			}
 		});
 		if (needsSnapshot) {
-			refresh();
+			if (!replacing) {
+				refresh();
+			}
 			return;
 		}
 		if (relabeled || removals.length) {
@@ -972,6 +1006,16 @@ function observeDocument(
 		for (const item of adds.keys()) {
 			recordInsertion(item);
 		}
+		styleEdits?.forEach((owner) => {
+			const id = idFor(owner);
+			if (id !== undefined && id > 0 && !inChangedSubtree(owner)) {
+				inlineStyles.add(owner);
+				data.attributes.push({
+					id,
+					attributes: { _cssText: styleContent(owner) },
+				});
+			}
+		});
 		texts.forEach((old, node) => {
 			const id = idFor(node);
 			if (!id || id < 0 || inChangedSubtree(node)) {
@@ -1187,20 +1231,28 @@ function observeDocument(
 	emit(snapshot, document.baseURI);
 	watch(document);
 	flushAttachments();
-	return (replacing = false) => {
+	for (const event of startup) {
+		if (signal.aborted || !active()) {
+			break;
+		}
+		config.emit(event);
+	}
+	startup = undefined;
+	return (mode?: "snapshot" | "privacy") => {
 		for (const [root, { observer, interactions }] of roots) {
-			if (!replacing) {
+			if (mode !== "privacy") {
 				const records = observer.takeRecords();
 				if (records.length) {
 					recordMutations(
 						records,
-						isShadowRoot(root) ? root.ownerDocument : root
+						isShadowRoot(root) ? root.ownerDocument : root,
+						mode === "snapshot"
 					);
 				}
 			}
 			interactions?.drain();
 		}
-		if (replacing) {
+		if (mode) {
 			return;
 		}
 		flushScrolls();

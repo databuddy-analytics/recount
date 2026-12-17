@@ -88,6 +88,10 @@ const attributes = [
 type Attribute = (typeof attributes)[number];
 const targetAttributes: ReadonlySet<string> = new Set(attributes);
 
+function roleName(value: unknown) {
+	return typeof value === "string" ? value.trim().toLowerCase() : undefined;
+}
+
 export function describeTarget(
 	name: string,
 	read: (name: Attribute) => unknown,
@@ -95,7 +99,7 @@ export function describeTarget(
 ): ActionTarget {
 	const tag = tags.has(name) ? name : "element";
 	const target: ActionTarget = { tag };
-	const role = read("role");
+	const role = roleName(read("role"));
 	if (typeof role === "string" && roles.has(role)) {
 		target.role = role;
 	}
@@ -633,7 +637,7 @@ function targetIndex({
 			: undefined;
 		for (const nodeId of changed) {
 			const node = nodes.get(nodeId);
-			const role = node?.attrs?.role;
+			const role = roleName(node?.attrs?.role);
 			const label = node?.attrs?.["data-replay-label"];
 			if (
 				(role === "alert" || role === "status") &&
