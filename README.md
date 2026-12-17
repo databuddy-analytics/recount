@@ -10,27 +10,27 @@ npm install @databuddy/replay
 
 | Import from `@databuddy/replay` | What you get | Minified JS | Gzip |
 | --- | --- | ---: | ---: |
-| `/headless` → `recordHeadless` | Live actions, form validation and errors | 11,071 B | 4,627 B |
-| `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 7,024 B | 3,049 B |
+| `/headless` → `recordHeadless` | Live actions, form validation and errors | 11,774 B | 4,851 B |
+| `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 7,598 B | 3,261 B |
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,103 B | 627 B |
-| `/record` → `record` | Snapshots, DOM changes and interactions | 28,134 B | 11,265 B |
-| `/dom` → `recordDOM` | Snapshots and DOM changes only | 16,806 B | 7,079 B |
-| `/player` → `createPlayer` | Sandboxed playback and seeking | 18,471 B | 7,693 B |
+| `/record` → `record` | Snapshots, DOM changes and interactions | 28,960 B | 11,521 B |
+| `/dom` → `recordDOM` | Snapshots and DOM changes only | 17,520 B | 7,325 B |
+| `/player` → `createPlayer` | Sandboxed playback and seeking | 19,903 B | 8,186 B |
 
 ## Benchmarks
 
-Against rrweb 2.4.0, Recount used **62.1% less recorder JavaScript**, started **3.03× faster** on 1,000 products and finished eight seeks **11.28× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
+Against rrweb 2.4.0, Recount used **61.0% less recorder JavaScript**, started **3.12× faster** on 1,000 products and finished eight seeks **11.40× faster** on the same recording. The bars compare minified JavaScript before compression. Recount covers a [narrower set of playback features](#playback-limits).
 
 ### Browser JavaScript
 
 ```text
                                      Minified        Gzip
-Recorder · 62.1% fewer bytes · 2.64×
-Recount  ██▍                         28,134 B    11,265 B
+Recorder · 61.0% fewer bytes · 2.56×
+Recount  ██▌                         28,960 B    11,521 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
-Player · 93.4% fewer bytes · 15.17×
-Recount  █▌                          18,471 B     7,693 B
+Player · 92.9% fewer bytes · 14.08×
+Recount  █▊                          19,903 B     8,186 B
 rrweb    ████████████████████████   280,141 B    86,897 B
 ```
 
@@ -40,9 +40,9 @@ Time for `record()` to return with a full snapshot and observers installed. The 
 
 | Products | rrweb median | Recount median | Speedup | rrweb p95 | Recount p95 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 0.595 ms | 0.250 ms | **2.38×** | 0.650 ms | 0.275 ms |
-| 1,000 | 5.550 ms | 1.830 ms | **3.03×** | 7.255 ms | 2.200 ms |
-| 5,000 | 31.770 ms | 9.800 ms | **3.24×** | 35.875 ms | 13.305 ms |
+| 100 | 0.990 ms | 0.390 ms | **2.54×** | 1.105 ms | 0.445 ms |
+| 1,000 | 9.385 ms | 3.005 ms | **3.12×** | 11.775 ms | 3.850 ms |
+| 5,000 | 51.550 ms | 16.190 ms | **3.18×** | 65.190 ms | 22.035 ms |
 
 ### Updating 1,000 products
 
@@ -50,10 +50,10 @@ We changed 900 prices and 900 stock flags and replaced 100 rows in 100 batches. 
 
 | Page measures size | No recorder | rrweb | Recount | Speedup vs rrweb |
 | --- | ---: | ---: | ---: | ---: |
-| Once at the end | 2.770 ms | 5.940 ms | 5.455 ms | **1.09×** |
-| After each batch | 14.000 ms | 17.380 ms | 16.780 ms | **1.04×** |
+| Once at the end | 5.125 ms | 10.475 ms | 9.225 ms | **1.14×** |
+| After each batch | 28.075 ms | 37.155 ms | 33.130 ms | **1.12×** |
 
-These are medians. With one layout at the end, the 95th percentiles were within 0.020 ms of each other (8.735 ms for rrweb and 8.715 ms for Recount). The order changed between runs.
+With one layout at the end, Recount saved 1.250 ms at the median. The 95th percentile was 14.115 ms for rrweb and 13.065 ms for Recount. Each recorder had the lower p95 in at least one run.
 
 ### Masked price updates
 
@@ -61,10 +61,10 @@ We raised 100 prices by one cent 60 times. Only 30 prices crossed $100 and neede
 
 | Recorder | Text edits | Raw JSON | Gzip |
 | --- | ---: | ---: | ---: |
-| rrweb | 6,000 | 187,059 B | 3,932 B |
-| Recount | 30 | 15,643 B | 1,050 B |
+| rrweb | 6,000 | 187,059 B | 3,948 B |
+| Recount | 30 | 15,643 B | 1,059 B |
 
-That saved **91.6%** of the raw bytes and **73.3%** with gzip. Both files use the original event arrays. Public prices still record every visible change.
+That saved **91.6%** of the raw bytes and **73.2%** with gzip. Both files use the original event arrays. Public prices still record every visible change.
 
 ### Seeking through the same recording
 
@@ -72,10 +72,10 @@ Both players loaded the rrweb recording from the product test. We spaced the 100
 
 | Eight seeks | rrweb | Recount | Speedup |
 | --- | ---: | ---: | ---: |
-| Median | 112.730 ms | 9.995 ms | **11.28×** |
-| p95 | 120.990 ms | 11.600 ms | **10.43×** |
+| Median | 178.565 ms | 15.670 ms | **11.40×** |
+| p95 | 235.295 ms | 25.405 ms | **9.26×** |
 
-The timer covers synchronous work in the seek calls. It excludes startup and painting. Recount reuses the existing page when the requested state can be reached by applying later events.
+Dividing the medians above gives 11.40×. Within individual runs the speedup ranged from 9.89× to 11.58×. The timer covers synchronous work in the seek calls. It excludes startup and painting. Recount reuses the existing page when the requested state can be reached by applying later events.
 
 ### rrweb's DOM workloads
 
@@ -83,14 +83,18 @@ Both recorders ran the same six [rrweb 2.4.0 benchmark pages](https://github.com
 
 | Page change | rrweb | Recount | Speedup |
 | --- | ---: | ---: | ---: |
-| Move a list of 10,000 items | 54.3 ms | 28.5 ms | **1.91×** |
-| Add, remove and re-add 10,000 nodes | 46.8 ms | 24.5 ms | **1.91×** |
-| Change 10,000 classes | 7.8 ms | 6.0 ms | **1.30×** |
-| Build 100 trees, 257 levels deep | 141.1 ms | 70.5 ms | **2.00×** |
-| Nest 1,000 elements one by one | 14.3 ms | 8.7 ms | **1.64×** |
-| Insert 1,000 branches of 10 nodes | 31.5 ms | 17.0 ms | **1.85×** |
+| Move a list of 10,000 items | 99.2 ms | 48.2 ms | **2.06×** |
+| Add, remove and re-add 10,000 nodes | 83.0 ms | 46.8 ms | **1.77×** |
+| Change 10,000 classes | 15.7 ms | 9.2 ms | **1.71×** |
+| Build 100 trees, 257 levels deep | 299.6 ms | 162.4 ms | **1.84×** |
+| Nest 1,000 elements one by one | 22.9 ms | 13.5 ms | **1.70×** |
+| Insert 1,000 branches of 10 nodes | 68.3 ms | 36.3 ms | **1.88×** |
 
-The smallest gap was on class changes. Across the three runs, rrweb took 1.12× to 1.70× as long as Recount.
+Recount finished all six workloads faster in each of the three runs. Across those 18 comparisons, rrweb took 1.53× to 2.06× as long.
+
+### Checkout forms
+
+A field named `style` can hide `form.style` from JavaScript. In a separate [checkout stress test](https://github.com/databuddy-analytics/recount/pull/10), we gave fields 32 names and checked the result after scrolling, resizing and removing forms. Recount matched the page in **32 of 32** cases and rrweb in **18 of 32**. Chromium, Firefox and WebKit agreed in both test orders. We picked names likely to cause collisions, so these results don’t predict failure rates on real checkouts.
 
 ### Recording size and compression
 
@@ -99,19 +103,19 @@ Each recorder captured the same 1,000 products and 100 update batches. The first
 | Compression | rrweb JSON | Recount JSON | Recount packed | Compress | Decompress |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | None | 578,539 B | 554,739 B | 139,424 B | — | — |
-| Gzip | 44,659 B | 41,954 B | 6,310 B | 0.182 ms | 0.051 ms |
-| Raw DEFLATE | 44,641 B | 41,936 B | 6,292 B | 0.169 ms | 0.029 ms |
-| Brotli 4 | 31,754 B | 29,116 B | 3,765 B | 0.156 ms | 0.045 ms |
-| Brotli 10 | 18,143 B | 16,364 B | 2,823 B | 34.347 ms | 0.055 ms |
-| Brotli 11 | 18,565 B | 18,010 B | 3,057 B | 148.260 ms | 0.046 ms |
-| Zstandard 1 | 20,755 B | 18,991 B | 3,785 B | 0.049 ms | 0.027 ms |
-| Zstandard 3 | 25,455 B | 22,601 B | 4,011 B | 0.048 ms | 0.027 ms |
+| Gzip | 44,663 B | 41,964 B | 6,312 B | 0.407 ms | 0.112 ms |
+| Raw DEFLATE | 44,645 B | 41,946 B | 6,294 B | 0.378 ms | 0.073 ms |
+| Brotli 4 | 31,777 B | 29,092 B | 3,791 B | 0.374 ms | 0.091 ms |
+| Brotli 10 | 18,246 B | 16,354 B | 2,752 B | 42.872 ms | 0.060 ms |
+| Brotli 11 | 18,525 B | 18,038 B | 3,081 B | 242.856 ms | 0.064 ms |
+| Zstandard 1 | 20,758 B | 19,006 B | 3,782 B | 0.061 ms | 0.040 ms |
+| Zstandard 3 | 25,453 B | 22,629 B | 4,012 B | 0.059 ms | 0.041 ms |
 
 Packing removed **74.9%** of Recount’s JSON bytes in this catalog. With gzip, the packed file was **85.9% smaller** than gzipped rrweb JSON. Repeated product rows compress particularly well. These figures apply to one synthetic recording and exclude rrweb’s optional packer.
 
-Compression times cover only the packed bytes. Packing took 0.498 ms and unpacking took 0.592 ms. Reading the decoded events with `extractTimeline` took 0.318 ms in Bun without a browser.
+Compression times cover only the packed bytes. Packing took 1.126 ms and unpacking took 1.327 ms. Reading the decoded events with `extractTimeline` took 0.741 ms in Bun without a browser.
 
-Use `writeReplayFile` for portable gzip. For server storage, Brotli 10 produced the smallest catalog. Zstandard 1 compressed it in 0.049 ms and used 962 B more. A storage service can compress the UTF-8 output of `encodeReplay` separately. Save the compression method with the batch and decompress before calling `decodeReplay`.
+Use `writeReplayFile` for portable gzip. For server storage, Brotli 10 produced the smallest catalog. Zstandard 1 compressed it in 0.061 ms and used 1,030 B more. A storage service can compress the UTF-8 output of `encodeReplay` separately. Save the compression method with the batch and decompress before calling `decodeReplay`.
 
 ### File encoding
 
@@ -127,21 +131,21 @@ Recount packs viewport and document headers, omits zero scroll offsets and empty
 
 ### Reproduce the numbers
 
-Run the benchmark with Bun and Playwright Chromium installed.
+Run the benchmark with Bun and Playwright Chromium installed. The [checkout stress test](https://github.com/databuddy-analytics/recount/pull/10) has its own procedure.
 
 ```sh
 bun install --frozen-lockfile
 for run in 1 2 3; do bun run bench; done
 ```
 
-To include the six DOM workloads, pass the absolute path to `packages/rrweb/test/html` in a trusted checkout of the `rrweb@2.4.0` tag as the final argument to `bench`. Each workload runs on fresh documents with one warmup and seven timed runs per recorder, alternating the order. The numbers above use the middle of three run medians for each recorder.
+To include the six DOM workloads, pass the absolute path to `packages/rrweb/test/html` in a trusted checkout of the `rrweb@2.4.0` tag as the final argument to `bench`. Each workload runs on fresh documents with one warmup and seven timed runs per recorder, alternating the order.
 
 - **Build** · Bun 1.4.5 bundles each named import separately for the browser, with minification and gzip level 9. The JavaScript baseline uses `record` from `@rrweb/record` and `Replayer` from `@rrweb/replay`, both 2.4.0. Both are benchmark-only dependencies.
 - **Environment** · Apple M4 Max, macOS 26.5.1, headless Chromium 156.0.8078.4. Synthetic pages, varying machine load. Small differences can change between runs.
 - **Capture** · On a cross-origin isolated page the recorders alternate for five warmups and 101 timed starts. Each product has a name and an Add button. Startup excludes page creation, script loading, teardown and encoding. Updates rotate through six warmups and 60 timed runs per recorder and with recording off. Timing includes layout and stopping, and excludes startup, painting and encoding.
 - **Playback** · Two warmups and 15 timed sets of eight seeks per player, alternating order. Recount includes events at the target time. The rrweb seek uses the next millisecond because it applies events strictly before its target.
-- **Storage** · The compression comparison uses Bun’s `node:zlib` defaults for gzip and raw DEFLATE, Brotli qualities 4, 10 and 11, and Zstandard levels 1 and 3. The benchmark checks decompression, every decoded event and the extracted timeline. Each operation has five warmups and 31 timed runs. Timestamps affect compressed size.
-- **Summary** · Take the middle of the three readings for each median, p95 or file size. Speedup is rrweb time divided by Recount time.
+- **Storage** · The catalog and masked prices use Bun’s default `node:zlib` gzip settings. We also measured raw DEFLATE, Brotli qualities 4, 10 and 11, and Zstandard levels 1 and 3 on the catalog. The benchmark checks decompression, every decoded event and the extracted timeline. Each operation has five warmups and 31 timed runs. Timestamps affect compressed size.
+- **Summary** · We report the middle of three readings for each median, p95 or file size. Speedups divide the rrweb time by the Recount time shown in the same row.
 
 ## Headless capture
 
@@ -166,6 +170,7 @@ Use fixed public names in `data-replay-label`. A click on a button icon identifi
 - The timeline includes clicks, touch, focus, scroll, resize, selection counts, media controls, visibility, connectivity, form attempts, resets and validation. A submit event records an attempt. `userTriggered` reflects browser trust.
 - Text edits coalesce until change, blur or validation. Silent script writes are ignored. Error events give categories only, without messages, stack traces or payloads. Disable them with `recordErrors: false`.
 - Enable movement with `recordMovement: true` and pointer capture on. Start a recorder in each frame you control. A click, focus or input event that reaches the document from an open shadow tree also starts form tracking inside that tree. Earlier events confined to the tree can be missed.
+- With `includeContext: true`, a control can carry its enclosing section's [public label](#which-request-finished). The headless recorder skips DOM changes. Reading status notices requires a visual recording.
 
 ### Read a visual recording without a browser
 
@@ -224,9 +229,56 @@ In a synthetic run of 60 cases, two agents independently identified all five ret
 | Timeline with notices | 1,793 | 228,104 | 71,538 |
 | Clicks, user edits and notices | 405 | 11,922 | 3,517 |
 
-The filter suits a single queue. Keep node IDs and request context when several requests can overlap.
+Notices cover labeled alerts and statuses added, relabeled or revealed in the recorded DOM. The reader skips snapshots, blocked regions, `hidden`, `aria-hidden="true"`, closed dialogs and the body of closed `details` elements. Changes inside the visible `summary` still count. The reader cannot evaluate CSS or verify a backend result.
 
-Notices cover labeled alerts and statuses added, relabeled or revealed in the recorded DOM. The reader skips snapshots, blocked regions, `hidden`, `aria-hidden="true"` and closed dialogs. It cannot evaluate CSS or verify that a backend operation succeeded. Strict 1.0.0 timeline readers reject the optional [notices field](format/README.md#timeline). Leave the option off when sending timelines to those readers.
+### Which request finished?
+
+Several panels can have the same Retry button and finish in a different order. Give each panel a fixed public label. Keep names, emails and customer IDs out of labels.
+
+```html
+<article data-replay-label="north">
+  <button data-replay-label="retry">Retry</button>
+  <p role="status" data-replay-label="queued">In queue</p>
+</article>
+```
+
+Set `includeContext: true` to get `north` on both the click and the next status update. The reader follows label changes in recording order, even when a panel gets reused.
+
+```ts
+const steps = [];
+for (const event of extractTimeline(events, { includeContext: true, includeNotices: true })) {
+  if (event.kind === "click") {
+    steps.push([event.offsetMs, event.target?.context, "click", event.target?.label]);
+  } else if (event.kind === "changes") {
+    for (const notice of event.notices ?? []) {
+      steps.push([event.offsetMs, notice.context, notice.role, notice.label]);
+    }
+  }
+}
+```
+
+In a synthetic rollout, eight panels displayed 24 services over three rounds. Results arrived out of order while old entries kept changing inside collapsed panels. Given only the rows above, Gemini 4 Neon identified all 12 retries in order and all 24 final on-screen states. Chromium, Firefox and WebKit produced identical rows.
+
+| Rollout input | Entries | JSON bytes | Tokens (`o200k_base`) |
+| --- | ---: | ---: | ---: |
+| Decoded Chromium recording | 303 | 299,019 | 90,324 |
+| Timeline with notices and context | 303 | 36,455 | 11,556 |
+| Clicks and notices with context | 124 | 4,033 | 1,302 |
+
+The 124 rows used **98.6% fewer tokens** than the decoded recording. This count uses the same tokenizer as the checkout example. The filter omits the page tree and unrelated actions. A label identifies a panel, but overlapping attempts within it can still require a separate request ID to verify the result.
+
+We also recorded the rollout with rrweb 2.4.0. Reading either recorder's events with `extractTimeline` gave the same 4,033 bytes in all three browsers. Here is what it took to keep the full visual session in Chromium. Each column uses one file for the whole recording.
+
+| Input to storage | Bytes | Gzip 9 | Brotli 10 |
+| --- | ---: | ---: | ---: |
+| rrweb JSON, 451 events | 319,228 | 21,434 | 9,422 |
+| Same rrweb events through `encodeReplay` | 171,007 | 9,494 | 6,413 |
+| Recount JSON, 303 events | 299,019 | 19,163 | 8,028 |
+| Same Recount events through `encodeReplay` | 139,346 | 6,803 | 4,814 |
+
+Both packed files decoded to their original event arrays. The recorder determines which events exist. Packing alone cut the gzipped rrweb recording by **55.7%**.
+
+Strict 1.0.0 and 1.0.1 readers reject the optional [context and notices fields](format/README.md#timeline). Leave both options off for those readers.
 
 ## Visual replay
 
@@ -240,7 +292,7 @@ const events: ReplayEvent[] = [];
 const recorder = record({ emit: event => events.push(event) });
 ```
 
-The visual recorder groups pointer samples for up to 500 ms and preserves their individual times. It flushes movement before interactions, a new snapshot, page exit and stop. Masked text fields update while the user types. Set `recordInputs: "change"` to record only the final masked length on change, page hide, snapshot or stop. Scripted updates are still recorded.
+The visual recorder groups pointer samples for up to 500 ms and preserves their individual times. It flushes movement before interactions, label changes, a new snapshot, page exit and stop. Imported recordings can deliver a batch after a label change. The timeline then uses the label at delivery. Masked text fields update while the user types. Set `recordInputs: "change"` to record only the final masked length on change, page hide, snapshot or stop. Scripted updates are still recorded.
 
 Call `recorder.snapshot()` for a fresh starting point, including when resuming capture. `beforeSnapshot` can veto a snapshot. For long sessions, flush batches outside input handlers and handle delivery and retries in your application.
 
@@ -298,7 +350,7 @@ To inspect an action, call `player.seek(action.offsetMs)` then `player.getNode(a
 - Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking does not reconstruct an animation's exact progress.
 - Capture skips pixels. The player restores embedded PNG, JPEG and WebP canvas images. Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
 - Media controls and elapsed time replay offline and muted. Loop boundaries can drift without a known duration.
-- Pointer and scroll positions between samples are estimates. The cursor moves between elements in the same document. A click interrupts the pointer path. Each scrolling element keeps its own path through clicks. A new page, snapshot or viewport size resets both. Recorded samples retain their coordinates.
+- Pointer and scroll positions between samples are estimates. A click interrupts the pointer path. Each scrolling element keeps its own path through clicks. Page, snapshot and viewport changes stop interpolation. On a repeat snapshot of the same page and viewport, the player keeps the last mouse position without repeating a click or carrying over a hover target. It skips this for touch events and recordings with attached frames, where coordinates may be relative to a child document.
 
 ## File format
 
