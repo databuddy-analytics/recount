@@ -165,7 +165,13 @@ function compareTimes(times: Record<"rrweb" | "recount", number[]>) {
 }
 
 async function updates(page: Page, layout: "end" | "each") {
-	await page.setContent("<!doctype html><main></main>");
+	await page.setContent(`<!doctype html><style>
+		body { margin: 0 }
+		article { height: 32px; display: flex; align-items: center }
+		span { width: 140px }
+		strong { width: 72px }
+		button:hover { background: coral }
+	</style><main></main>`);
 	return page.evaluate(
 		async ({ incremental, mutation, layout }) => {
 			const product = (id: number) =>
@@ -274,13 +280,14 @@ async function updates(page: Page, layout: "end" | "each") {
 	);
 }
 
-async function maskedPrices(page: Page) {
+async function maskedPrices(page: Page, property: "data" | "textContent") {
 	await page.goto("https://bench.test/");
 	await loadScript(page, "recount");
 	await loadScript(page, "rrweb");
+	await loadScript(page, "player");
 	await page.setContent('<!doctype html><main class="rr-mask"></main>');
 	const results = await page.evaluate(
-		async ({ snapshot, text, incremental, mutation }) => {
+		async ({ property, incremental, mutation }) => {
 			const main = document.querySelector("main");
 			if (!main) {
 				throw new Error("Missing prices");
@@ -293,30 +300,18 @@ async function maskedPrices(page: Page) {
 				const prices = Array.from({ length: 100 }, (_, i) => {
 					const span = document.createElement("span");
 					main.append(span);
-					return span.appendChild(document.createTextNode(price(i, 0)));
+					const text = span.appendChild(document.createTextNode(price(i, 0)));
+					return { text, span };
 				});
 				const events: ReplayEvent[] = [];
-				const masks = new Map<number, string | null>();
+				const playback: ReplayEvent[] = [];
 				let edits = 0;
-				function read(node: SerializedNode) {
-					if (node.type === text) {
-						masks.set(node.id, node.textContent);
-					} else if ("childNodes" in node) {
-						node.childNodes.forEach(read);
-					}
-				}
+				let tick = 0;
 				function emit(event: ReplayEvent) {
 					events.push(event);
-					if (event.type === snapshot) {
-						read(event.data.node);
-					} else if (
-						event.type === incremental &&
-						event.data.source === mutation
-					) {
-						for (const { id, value } of event.data.texts) {
-							masks.set(id, value);
-							edits++;
-						}
+					playback.push({ ...event, timestamp: tick });
+					if (event.type === incremental && event.data.source === mutation) {
+						edits += event.data.texts.length + event.data.adds.length;
 					}
 				}
 				const stop =
@@ -326,37 +321,48 @@ async function maskedPrices(page: Page) {
 				if (!stop) {
 					throw new Error(`${recorder} did not start`);
 				}
-				for (let tick = 0; tick <= 60; tick++) {
-					if (tick) {
-						prices.forEach((node, i) => {
-							node.data = price(i, tick);
-						});
-						await Promise.resolve();
-					}
+				for (tick = 1; tick <= 60; tick++) {
+					prices.forEach(({ text, span }, i) => {
+						if (property === "data") {
+							text.data = price(i, tick);
+						} else {
+							span.textContent = price(i, tick);
+						}
+					});
+					await Promise.resolve();
+				}
+				stop();
+				const player = window.player({ root: document.body, events: playback });
+				const doc = document.querySelector("iframe")?.contentDocument;
+				for (let at = 0; at <= 60; at++) {
+					player.seek(at);
+					const labels = doc?.querySelectorAll("main span");
 					if (
-						masks.size !== prices.length ||
-						[...masks.values()].some(
-							(value, i) => value !== "*".repeat(price(i, tick).length)
+						labels?.length !== prices.length ||
+						[...labels].some(
+							(label, i) =>
+								label.textContent !== "*".repeat(price(i, at).length)
 						)
 					) {
 						throw new Error(
-							`${recorder} recorded the wrong price mask at tick ${tick}`
+							`${recorder} recorded the wrong price mask at tick ${at}`
 						);
 					}
 				}
-				stop();
+				player.destroy();
 				results.push({ recorder, edits, json: JSON.stringify(events) });
 			}
 			return results;
 		},
 		{
-			snapshot: EventType.FullSnapshot,
-			text: NodeType.Text,
+			property,
 			incremental: EventType.IncrementalSnapshot,
 			mutation: IncrementalSource.Mutation,
 		}
 	);
-	console.log("100 masked prices × 60 ticks · raw JSON and default gzip bytes");
+	console.log(
+		`100 masked prices × 60 ticks via ${property} · raw JSON and default gzip bytes`
+	);
 	console.table(
 		results.map(({ recorder, edits, json }) => ({
 			recorder,
@@ -477,15 +483,68 @@ function compression(rrweb: string, recount: string) {
 	});
 }
 
-async function playback(page: Page, recording: string) {
+function scrubCatalog(events: ReplayEvent[]) {
+	const snapshot = events.find(
+		(event) => event.type === EventType.FullSnapshot
+	);
+	ok(snapshot);
+	const buttons: number[] = [];
+	function visit(node: SerializedNode) {
+		if (node.type === NodeType.Element && node.tagName === "button") {
+			buttons.push(node.id);
+		}
+		if ("childNodes" in node) {
+			node.childNodes.forEach(visit);
+		}
+	}
+	visit(snapshot.data.node);
+	const track = events.slice(0, events.indexOf(snapshot) + 1);
+	for (const [i, id] of buttons.slice(0, 100).entries()) {
+		const timestamp = snapshot.timestamp + i * 50;
+		const type = EventType.IncrementalSnapshot;
+		track.push({
+			type,
+			timestamp,
+			data: {
+				source: IncrementalSource.MouseMove,
+				positions: [
+					{ id, x: 225 + (i % 15), y: i % 2 ? 48 : 16, timeOffset: 0 },
+				],
+			},
+		});
+		if (i % 2 === 0) {
+			track.push({
+				type,
+				timestamp,
+				data: {
+					source: IncrementalSource.Scroll,
+					id: snapshot.data.node.id,
+					x: 0,
+					y: 32 * i,
+				},
+			});
+		}
+	}
+	return track;
+}
+
+async function playback(page: Page, recording: string, scrub: boolean) {
 	await page.goto("https://bench.test/");
 	await loadScript(page, "player");
 	await loadScript(page, "rrwebPlayer");
-	const times = await page.evaluate(async (events: ReplayEvent[]) => {
-		for (const [index, event] of events.entries()) {
-			event.timestamp = 100 + Math.max(0, index - 1) * 50;
-		}
-		const offsets = [0, 1250, 2500, 3750, 4999, 500, 4250, 1500];
+	const catalog: ReplayEvent[] = JSON.parse(recording);
+	for (const [index, event] of catalog.entries()) {
+		event.timestamp = 100 + Math.max(0, index - 1) * 50;
+	}
+	const args = {
+		source: JSON.stringify(scrub ? scrubCatalog(catalog) : catalog),
+		scrub,
+	};
+	const times = await page.evaluate(async ({ source, scrub }) => {
+		const events: ReplayEvent[] = JSON.parse(source);
+		const offsets = scrub
+			? [4400, 1200, 3800, 300, 4700, 500, 2200, 1400]
+			: [0, 1250, 2500, 3750, 4999, 500, 4250, 1500];
 		const left = document.createElement("div");
 		const right = document.createElement("div");
 		document.body.append(left, right);
@@ -517,25 +576,62 @@ async function playback(page: Page, recording: string) {
 				requestAnimationFrame(() => requestAnimationFrame(resolve))
 			);
 			for (const { root, seek } of players) {
+				const frame = root.querySelector("iframe");
+				if (!frame) {
+					throw new Error("Missing replay frame");
+				}
 				for (const at of offsets) {
 					seek(at);
-					const doc = root.querySelector("iframe")?.contentDocument;
+					const doc = frame.contentDocument;
+					const updates = scrub ? 0 : Math.floor(at / 50);
 					if (
 						doc?.querySelectorAll("article").length !== 1000 ||
 						doc.querySelectorAll('[aria-disabled="true"]').length !==
-							Math.floor(at / 50) * 9 ||
+							updates * 9 ||
 						doc.querySelector("strong")?.textContent !==
-							(at < 50 ? "$20" : "$10")
+							(updates ? "$10" : "$20")
 					) {
 						throw new Error(`Incorrect catalog after seeking to ${at} ms`);
+					}
+					if (scrub) {
+						const row = at / 50;
+						const button = doc.querySelectorAll("button")[row];
+						const mouse = root.querySelector<HTMLElement>(".replayer-mouse");
+						const point = frame.nextElementSibling?.getBoundingClientRect();
+						const rect = frame.getBoundingClientRect();
+						const x = mouse
+							? Number.parseFloat(mouse.style.left)
+							: point && point.x + point.width / 2 - rect.x;
+						const y = mouse
+							? Number.parseFloat(mouse.style.top)
+							: point && point.y + point.height / 2 - rect.y;
+						if (
+							x !== 225 + (row % 15) ||
+							y !== 16 ||
+							doc.defaultView?.scrollY !== 32 * row ||
+							!button ||
+							doc.elementFromPoint(x, y) !== button ||
+							getComputedStyle(button).backgroundColor !== "rgb(255, 127, 80)"
+						) {
+							throw new Error(
+								`Incorrect pointer, scroll or hover after seeking to ${at} ms`
+							);
+						}
 					}
 				}
 			}
 			for (let round = -2; round < 15; round++) {
-				for (const { seek, samples } of players.reverse()) {
+				for (const { root, seek, samples } of players.reverse()) {
+					const doc = root.querySelector("iframe")?.contentDocument;
+					if (!doc) {
+						throw new Error("Missing replay document");
+					}
 					const start = performance.now();
 					for (const at of offsets) {
 						seek(at);
+						if (scrub) {
+							doc.body.getBoundingClientRect();
+						}
 					}
 					const elapsed = performance.now() - start;
 					if (round >= 0) {
@@ -548,8 +644,12 @@ async function playback(page: Page, recording: string) {
 			rrweb.destroy();
 			recount.destroy();
 		}
-	}, JSON.parse(recording));
-	console.log("8 seeks on the same rrweb catalog recording · synchronous ms");
+	}, args);
+	console.log(
+		scrub
+			? "8 seeks through cursor and scroll samples · ms including layout"
+			: "8 seeks on the same rrweb catalog recording · synchronous ms"
+	);
 	compareTimes(times);
 }
 
@@ -737,12 +837,14 @@ try {
 		console.log(`Startup in ms · ${rows} rows · baseline is rrweb`);
 		compareTimes(await startup(page, rows));
 	}
-	await maskedPrices(page);
+	await maskedPrices(page, "data");
 	const directory = process.argv[2];
 	if (directory) {
 		await mutationBench(page, directory);
 	}
-	await playback(page, catalog);
+	await playback(page, catalog, false);
+	await playback(page, catalog, true);
+	await maskedPrices(page, "textContent");
 } finally {
 	await browser.close();
 }
