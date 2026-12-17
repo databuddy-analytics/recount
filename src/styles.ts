@@ -11,7 +11,7 @@ import {
 	incrementalEvent,
 	isTag,
 	observeMethod,
-	observeSetter,
+	observeProperty,
 } from "./observers";
 import { cleanStyleUrls, type MaskPath } from "./privacy";
 
@@ -46,28 +46,23 @@ function observeStyles(
 		}
 		adopted.delete(root);
 	}
-	function adopt(root: Root) {
+	function adopt(root: Root, list = root.adoptedStyleSheets) {
 		const id = idFor(root);
-		if (
-			id === undefined ||
-			id < 0 ||
-			signal.aborted ||
-			!root.adoptedStyleSheets
-		) {
+		if (id === undefined || id < 0 || signal.aborted || !list) {
 			return;
 		}
 		const previous = adopted.get(root);
-		const current = [...root.adoptedStyleSheets];
-		if (!previous && !current.length) {
+		if (!previous && !list.length) {
 			return;
 		}
 		if (
-			previous?.length === current.length &&
-			previous.every((s, i) => current[i] === s)
+			previous?.length === list.length &&
+			previous.every((s, i) => list[i] === s)
 		) {
 			return;
 		}
 		forget(root);
+		const current = [...list];
 		adopted.set(root, current);
 		const styles = [];
 		const styleIds = [];
@@ -119,7 +114,7 @@ function observeStyles(
 		return undefined;
 	}
 	const pending = new Map<CSSStyleSheet, CSSRule | undefined>();
-	const assignments = new Set<Root>();
+	const assignments = new Map<Root, CSSStyleSheet[] | undefined>();
 	function beginEdit(sheet: CSSStyleSheet) {
 		const owner = sheet.ownerNode;
 		if (!owner || edited.has(owner)) {
@@ -154,8 +149,8 @@ function observeStyles(
 		if (signal.aborted) {
 			return;
 		}
-		for (const root of assignments) {
-			adopt(root);
+		for (const [root, list] of assignments) {
+			adopt(root, list);
 		}
 		assignments.clear();
 		for (const [sheet, rule] of pending) {
@@ -232,19 +227,25 @@ function observeStyles(
 	}
 	if (win) {
 		for (const proto of [win.Document.prototype, win.ShadowRoot.prototype]) {
-			observeSetter(
-				proto,
-				"adoptedStyleSheets",
-				(root) => {
-					if (root instanceof win.Document || root instanceof win.ShadowRoot) {
-						if (!assignments.size) {
-							queueMicrotask(flush);
+			for (const slot of ["get", "set"] as const) {
+				observeProperty(
+					proto,
+					"adoptedStyleSheets",
+					slot,
+					(root, list) => {
+						if (
+							root instanceof win.Document ||
+							root instanceof win.ShadowRoot
+						) {
+							if (!assignments.size) {
+								queueMicrotask(flush);
+							}
+							assignments.set(root, Array.isArray(list) ? list : undefined);
 						}
-						assignments.add(root);
-					}
-				},
-				signal
-			);
+					},
+					signal
+				);
+			}
 		}
 		for (const method of [
 			"insertRule",

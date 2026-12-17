@@ -13,6 +13,7 @@ import {
 	MASK_CLASS,
 	composedParent,
 	observeMethod,
+	onAbort,
 	recordingGuard,
 	sameOriginDocument,
 } from "./observers";
@@ -64,7 +65,7 @@ const PRIVATE = `${PRIVATE_TAGS.join(",")},${EDITABLE},.rr-mask`;
 const UNMASK = "[data-replay-unmask]";
 
 function protectedBy(node: Node, selector: string): boolean {
-	if (!node.isConnected || hasAncestor(node, selector)) {
+	if (!nodeProperty(node, "isConnected") || hasAncestor(node, selector)) {
 		return true;
 	}
 	const owner = nodeProperty(node, "ownerDocument") ?? node;
@@ -246,12 +247,16 @@ export function startRecording(
 			disconnect();
 		}
 	}
-	function snapshot() {
+	function snapshot(required = false) {
 		if (!active()) {
 			return;
 		}
 		try {
 			if (config.beforeSnapshot?.() === false || stopped) {
+				if (required === true && !stopped) {
+					disconnect();
+					config.onError?.(new Error("Required privacy snapshot declined"));
+				}
 				return;
 			}
 			drain?.(true);
@@ -266,7 +271,7 @@ export function startRecording(
 				observers,
 				controller.signal,
 				active,
-				snapshot,
+				() => snapshot(true),
 				fail
 			);
 			if (!controller.signal.aborted) {
@@ -285,7 +290,7 @@ export function startRecording(
 	) {
 		stopped = true;
 	} else {
-		signal?.addEventListener("abort", disconnect, { once: true });
+		onAbort(signal, disconnect);
 		snapshot();
 	}
 	return { stop, snapshot };
@@ -357,6 +362,13 @@ function observeDocument(
 	const elementMethods = Element.prototype;
 
 	const roots = new Map<Root, WatchedRoot>();
+	function forDocument(doc: Document, visit: (state: WatchedRoot) => void) {
+		for (const [root, state] of roots) {
+			if (root === doc || root.ownerDocument === doc) {
+				visit(state);
+			}
+		}
+	}
 	const afterCapture: (() => void)[] = [];
 	const blocked = config.recordIframes ? BLOCKED : `${BLOCKED},iframe`;
 	const idFor = (node: Node): number | undefined => {
@@ -373,7 +385,7 @@ function observeDocument(
 		layout?.disconnect();
 		initialScrolls.clear();
 		pendingScrolls.forEach((node, id) => {
-			if (!node.isConnected || ids.get(node) !== id) {
+			if (!nodeProperty(node, "isConnected") || ids.get(node) !== id) {
 				return;
 			}
 			const { x, y } = scrollPosition(node);
@@ -705,13 +717,11 @@ function observeDocument(
 			return;
 		}
 		if (roots.size > 1 && records.some((record) => record.addedNodes.length)) {
-			for (const [root, { observer }] of roots) {
-				if (root === doc || root.ownerDocument === doc) {
-					for (const record of observer.takeRecords()) {
-						records.push(record);
-					}
+			forDocument(doc, ({ observer }) => {
+				for (const record of observer.takeRecords()) {
+					records.push(record);
 				}
-			}
+			});
 		}
 		const data: MutationData = {
 			source: SOURCE_MUTATION,
@@ -721,15 +731,14 @@ function observeDocument(
 			attributes: [],
 		};
 		const adds = new Set<Node>();
+		const removals: MutationRecord[] = [];
 		const texts = new Map<Node, string | null>();
 		const changed = new Map<Element, Record<string, string | null>>();
 		const stylesheet = styles.get(doc);
+		let relabeled: Set<Node> | undefined;
 		records.forEach((record) => {
 			const { target, attributeName: name } = record;
 			if (name && isElement(target)) {
-				if (name === "data-replay-label") {
-					roots.get(doc)?.interactions?.flushMotion?.();
-				}
 				if (
 					ignoredAttribute(name) ||
 					(name === "value" && privateDisplay(target)) ||
@@ -741,19 +750,14 @@ function observeDocument(
 				}
 				const key =
 					name === "href" &&
-					elementMethods.hasAttribute.call(target, "xlink:href")
+					record.attributeNamespace === "http://www.w3.org/1999/xlink"
 						? "xlink:href"
 						: name;
-				const attrs = changed.get(target);
-				if (!attrs) {
-					changed.set(target, { [key]: record.oldValue });
-				} else if (!Object.prototype.hasOwnProperty.call(attrs, key)) {
-					Object.defineProperty(attrs, key, {
-						value: record.oldValue,
-						enumerable: true,
-						configurable: true,
-						writable: true,
-					});
+				const attrs: Record<string, string | null> =
+					changed.get(target) ?? Object.create(null);
+				if (!(key in attrs)) {
+					attrs[key] = record.oldValue;
+					changed.set(target, attrs);
 				}
 			} else if (
 				stylesheet?.syncText(
@@ -766,32 +770,20 @@ function observeDocument(
 					texts.set(target, record.oldValue);
 				}
 			} else {
-				const parentId = ids.get(target);
-				for (const removed of record.removedNodes) {
-					const id = ids.get(removed);
-					if (id && parentId) {
-						data.removes.push({
-							id,
-							parentId,
-							...(isShadowRoot(target) ? { isShadow: true } : {}),
-						});
-						ids.delete(removed);
-					}
+				if (record.removedNodes.length) {
+					removals.push(record);
 				}
 				for (const added of record.addedNodes) {
 					adds.add(added);
 				}
 			}
 		});
-		if (data.removes.length) {
-			prune();
-		}
-		function hasAddedAncestor(node: Node | null) {
-			if (!adds.size) {
+		function inChangedSubtree(node: Node | null, labels?: Set<Node>) {
+			if (!adds.size && !labels) {
 				return false;
 			}
 			for (let current = node; current; current = composedParent(current)) {
-				if (adds.has(current)) {
+				if (adds.has(current) || labels?.has(current)) {
 					return true;
 				}
 			}
@@ -806,12 +798,15 @@ function observeDocument(
 			if (!id || needsSnapshot) {
 				return;
 			}
-			const added = hasAddedAncestor(target);
+			const added = inChangedSubtree(target);
 			let change: AttributeMutation | undefined;
 			for (const key of Object.keys(attributes)) {
 				const value = elementMethods.getAttribute.call(target, key);
 				const old = attributes[key] ?? null;
-				if (boundaryChanged(target, key, old, value) && target.isConnected) {
+				if (
+					boundaryChanged(target, key, old, value) &&
+					nodeProperty(target, "isConnected")
+				) {
 					needsSnapshot = true;
 					return;
 				}
@@ -831,6 +826,9 @@ function observeDocument(
 					visibleParent = parent;
 					change = { id, attributes };
 					data.attributes.push(change);
+				}
+				if (key === "data-replay-label") {
+					(relabeled ??= new Set()).add(target);
 				}
 				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
 					(attributeTargets ??= new Map()).set(change.id, target);
@@ -854,10 +852,39 @@ function observeDocument(
 			refresh();
 			return;
 		}
+		if (relabeled || removals.length) {
+			const affected = (node: Node) =>
+				!nodeProperty(node, "isConnected") || inChangedSubtree(node, relabeled);
+			forDocument(doc, ({ interactions }) => {
+				interactions?.flushMotion(affected);
+				interactions?.inputs?.commitMoved(affected);
+			});
+		}
+		for (const { target, removedNodes } of removals) {
+			const parentId = ids.get(target);
+			if (!parentId) {
+				continue;
+			}
+			for (const removed of removedNodes) {
+				const id = ids.get(removed);
+				if (!id) {
+					continue;
+				}
+				data.removes.push({
+					id,
+					parentId,
+					...(isShadowRoot(target) ? { isShadow: true } : {}),
+				});
+				ids.delete(removed);
+			}
+		}
+		if (data.removes.length) {
+			prune();
+		}
 		const inserted = new Set<Node>();
 		function recordInsertion(node: Node) {
 			const parent = nodeProperty(node, "parentNode");
-			if (!parent || inserted.has(node) || hasAddedAncestor(parent)) {
+			if (!parent || inserted.has(node) || inChangedSubtree(parent)) {
 				return;
 			}
 			const parentId = idFor(parent);
@@ -895,7 +922,7 @@ function observeDocument(
 		}
 		texts.forEach((old, node) => {
 			const id = idFor(node);
-			if (!id || id < 0 || hasAddedAncestor(node)) {
+			if (!id || id < 0 || inChangedSubtree(node)) {
 				return;
 			}
 			const policy = textPolicy(node);
@@ -923,8 +950,10 @@ function observeDocument(
 
 	const styles = new WeakMap<Document, DocumentStyles>();
 	function unwatch(root: Root) {
+		const watched = roots.get(root);
+		watched?.interactions?.drain();
 		styles.get(isShadowRoot(root) ? root.ownerDocument : root)?.forget(root);
-		roots.get(root)?.controller.abort();
+		watched?.controller.abort();
 		roots.delete(root);
 	}
 	function prune() {
@@ -953,10 +982,18 @@ function observeDocument(
 		if (roots.has(root) || signal.aborted) {
 			return;
 		}
-		const controller = new AbortController();
-
-		const local = controller.signal;
 		const doc = isShadowRoot(root) ? root.ownerDocument : root;
+		const embedding: Element[] = [];
+		for (let owner = doc; owner !== document;) {
+			const frame = owner.defaultView?.frameElement;
+			if (!frame) {
+				return;
+			}
+			embedding.push(frame);
+			owner = frame.ownerDocument;
+		}
+		const controller = new AbortController();
+		const local = controller.signal;
 		const observer = new MutationObserver((records) => {
 			try {
 				recordMutations(records, doc);
@@ -971,19 +1008,28 @@ function observeDocument(
 			attributeOldValue: true,
 			characterDataOldValue: true,
 		});
-		local.addEventListener("abort", () => observer.disconnect(), {
-			once: true,
-		});
+		onAbort(local, () => observer.disconnect());
 		const watched: WatchedRoot = { controller, observer };
+		const win = doc.defaultView;
 		roots.set(root, watched);
 		let replacement: Observers["current"];
 		watched.interactions = observers.interactions?.(
 			root,
-			(node, flushChanges) => {
+			(node, mode) => {
 				if (local.aborted || (config.active && !active())) {
 					return;
 				}
-				if (flushChanges && node.isConnected) {
+				if (mode === "queued") {
+					if (
+						(nodeProperty(node, "ownerDocument") ?? node) !== doc ||
+						hasAncestor(node, blocked) ||
+						embedding.some((frame) => hasAncestor(frame, blocked))
+					) {
+						return;
+					}
+					return ids.get(node);
+				}
+				if (mode === "flush" && nodeProperty(node, "isConnected")) {
 					try {
 						flushTarget(node, nodeProperty(node, "ownerDocument") ?? doc);
 						if (signal.aborted) {
@@ -1010,8 +1056,23 @@ function observeDocument(
 		if (local.aborted) {
 			return;
 		}
-		const win = doc.defaultView;
+		roots.get(doc)?.interactions?.inputs?.watch(root, local);
 		if (!isShadowRoot(root) && win) {
+			if (watched.interactions) {
+				const options = { capture: true, passive: true, signal: local };
+				const drain = () =>
+					forDocument(doc, ({ interactions }) => interactions?.drain());
+				win.addEventListener("pagehide", drain, options);
+				win.addEventListener(
+					"visibilitychange",
+					() => {
+						if (doc.visibilityState === "hidden") {
+							drain();
+						}
+					},
+					options
+				);
+			}
 			if (observers.styles) {
 				styles.set(
 					doc,
@@ -1041,19 +1102,15 @@ function observeDocument(
 		styles.get(doc)?.watch(root, local);
 	}
 	observers.current = { idFor, emit };
-	signal.addEventListener(
-		"abort",
-		() => {
-			observers.current = undefined;
-			layout?.disconnect();
-			pendingScrolls.clear();
-			for (const { controller } of roots.values()) {
-				controller.abort();
-			}
-			roots.clear();
-		},
-		{ once: true }
-	);
+	onAbort(signal, () => {
+		observers.current = undefined;
+		layout?.disconnect();
+		pendingScrolls.clear();
+		for (const { controller } of roots.values()) {
+			controller.abort();
+		}
+		roots.clear();
+	});
 	const node = serializeNode(document, textPolicy(document));
 	if (!node || signal.aborted) {
 		return;

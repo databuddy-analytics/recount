@@ -11,9 +11,10 @@ import {
 	isShadowRoot,
 	isTag,
 	observeMethod,
+	onAbort,
 	recordingGuard,
 } from "./observers";
-import { observeActivity } from "./interactions";
+import { type NodeLookup, observeActivity } from "./interactions";
 import { cleanReplayUrl } from "./privacy";
 import type { RecordOptions } from "./record";
 import {
@@ -161,17 +162,17 @@ function observeForms(
 }
 
 export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
-	let flush: (() => void) | undefined;
+	let observer: ReturnType<typeof observeActivity> | undefined;
 	let controller: AbortController | undefined;
 	const { signal } = config;
 	function disconnect() {
-		flush = undefined;
+		observer = undefined;
 		controller?.abort();
 		signal?.removeEventListener("abort", disconnect);
 	}
 	function stop() {
-		const drain = flush;
-		flush = undefined;
+		const drain = observer?.drain;
+		observer = undefined;
 		try {
 			drain?.();
 		} finally {
@@ -189,7 +190,7 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 
 	controller = new AbortController();
 	const local = controller.signal;
-	signal?.addEventListener("abort", disconnect, { once: true });
+	onAbort(signal, disconnect);
 	const options = { signal: local, passive: true, capture: true };
 	const ids = new WeakMap<Node, number>();
 	let lastId = 0;
@@ -211,11 +212,15 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 			config.includeContext
 		);
 	}
-	function idFor(node: Node) {
+	const idFor: NodeLookup = (node, mode) => {
+		if (!active() || hasAncestor(node, BLOCKED)) {
+			return;
+		}
+		if (mode === "queued") {
+			return ids.get(node);
+		}
 		if (
-			!active() ||
-			Node.prototype.getRootNode.call(node, { composed: true }) !== document ||
-			hasAncestor(node, BLOCKED)
+			Node.prototype.getRootNode.call(node, { composed: true }) !== document
 		) {
 			return;
 		}
@@ -225,8 +230,12 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 			ids.set(node, id);
 		}
 		return id;
-	}
+	};
 	function send(event: Signal) {
+		observer?.flushMotion();
+		emit(event);
+	}
+	function emit(event: Signal) {
 		if (!active()) {
 			return;
 		}
@@ -306,17 +315,17 @@ export function recordHeadless(config: HeadlessOptions): { stop: () => void } {
 		if (config.recordInputs !== false) {
 			observeForms(options, idFor, controlFor, send);
 		}
-		flush = observeActivity(
+		observer = observeActivity(
 			document,
 			{
 				view: window,
 				options,
 				idFor,
-				send(data, node, trusted) {
-					const target = node && controlFor(node);
+				controlFor,
+				send(data, target, trusted) {
 					if (isMovement(data)) {
 						for (const point of data.positions) {
-							send(movement(data, point, target));
+							emit(movement(data, point, target));
 						}
 						return;
 					}

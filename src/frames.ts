@@ -16,7 +16,7 @@ import {
 	SOURCE_TOUCH_MOVE,
 } from "./codes";
 import type { ReplayEvent, SerializedNode } from "./events";
-import { incrementalEvent, sameOriginDocument } from "./observers";
+import { incrementalEvent, onAbort, sameOriginDocument } from "./observers";
 
 export interface FrameMessages {
 	ready: string;
@@ -304,15 +304,11 @@ export function frameConnections({
 			}
 		}
 	}
-	signal.addEventListener(
-		"abort",
-		() => {
-			for (const port of ports.values()) {
-				port.close();
-			}
-			ports.clear();
-		},
-		{ once: true }
-	);
+	onAbort(signal, () => {
+		for (const port of ports.values()) {
+			port.close();
+		}
+		ports.clear();
+	});
 	return { watchFrame, observe, prune };
 }

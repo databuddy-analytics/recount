@@ -576,6 +576,13 @@ test("missing sibling anchors still restore descendants in either arrival order"
 		const results = [];
 		for (const reverse of [false, true]) {
 			const player = window.replayApp.createPlayer({ root, events });
+			const summary = (id: number, label: string): SerializedElement => ({
+				type: 2,
+				id,
+				tagName: "summary",
+				childNodes: [],
+				attributes: { role: "status", "data-replay-label": label },
+			});
 			const mutation = {
 				type: 3,
 				timestamp: initial.timestamp + 1,
@@ -610,6 +617,25 @@ test("missing sibling anchors still restore descendants in either arrival order"
 							nextId: null,
 							node: { type: 3, textContent: "Tea", id: 102 },
 						},
+						{ parentId: 110, nextId: 112, node: summary(111, "active") },
+						{ parentId: 110, nextId: 113, node: summary(112, "other") },
+						{
+							parentId: body.id,
+							nextId: null,
+							node: {
+								type: 2,
+								id: 109,
+								tagName: "div",
+								childNodes: [
+									{
+										type: 2,
+										id: 110,
+										tagName: "details",
+										childNodes: [summary(113, "old")],
+									},
+								],
+							},
+						},
 					],
 				},
 			} satisfies ReplayEvent;
@@ -619,18 +645,34 @@ test("missing sibling anchors still restore descendants in either arrival order"
 			player.append([mutation]);
 			player.seek(player.duration);
 			const doc = root.querySelector("iframe")?.contentDocument;
+			const changes = [
+				...window.replayApp.extractTimeline([...events, mutation], {
+					includeNotices: true,
+				}),
+			];
 			results.push([
 				doc?.querySelector("article strong")?.textContent,
 				Array.from(
 					doc?.querySelectorAll("header,nav,article") ?? [],
 					(el) => el.localName
 				),
+				Array.from(doc?.querySelectorAll("details summary") ?? [], (el) =>
+					el.getAttribute("data-replay-label")
+				),
+				changes.flatMap((e) =>
+					e.kind === "changes" ? (e.notices?.map((n) => n.label) ?? []) : []
+				),
 			]);
 			player.destroy();
 		}
 		return results;
 	});
-	const expected = ["Tea", ["header", "nav", "article"]];
+	const expected = [
+		"Tea",
+		["header", "nav", "article"],
+		["active", "other", "old"],
+		["active"],
+	];
 	expect(result).toEqual([expected, expected]);
 });
 
@@ -1172,6 +1214,83 @@ test("display masking covers snapshots, inserted elements and attribute changes"
 	expect(data).toContain("New");
 });
 
+test("preload candidates, unfinished CSS URLs and both SVG links respect capture privacy", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(async () => {
+		const log: ReplayEvent[] = [];
+		const link = document.createElement("link");
+		link.rel = "preload";
+		link.as = "image";
+		link.setAttribute("imagesrcset", "/accounts/737/photo?private-secret 1x");
+		document.head.append(link);
+		const box = document.body.appendChild(document.createElement("div"));
+		box.hidden = true;
+		box.setAttribute(
+			"style",
+			"background:url(/accounts/737/photo?private-secret"
+		);
+		const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+		const xlink = "http://www.w3.org/1999/xlink";
+		use.setAttributeNS(xlink, "xlink:href", "#public-icon");
+		document.body.append(use);
+		const rec = window.replayApp.record({
+			maskDisplayValues: true,
+			maskPath: (path) => path.replace("737", "*"),
+			emit: (e) => log.push(e),
+		});
+		link.setAttribute("imagesrcset", "/accounts/737/banner?private-secret 2x");
+		box.setAttribute(
+			"style",
+			'background:url("/accounts/737/cover?private-secret'
+		);
+		use.setAttributeNS(xlink, "xlink:href", "#private-frag");
+		await Promise.resolve();
+		const icon = box.appendChild(document.createElement("i"));
+		icon.setAttribute(
+			"style",
+			"mask-image:url('/accounts/737/icon?private-secret"
+		);
+		rec.stop();
+		return log;
+	});
+	const file = encodeRecount({ kind: "replay", events });
+	expect(parseRecount(file)).toEqual({ kind: "replay", events });
+	expect(file).not.toMatch(
+		/private-secret|private-frag|imagesrcset|accounts\/737/
+	);
+	expect(file).toContain("#public-icon");
+	expect(file).toContain("accounts/*/photo");
+	expect(file).toContain("accounts/*/icon");
+});
+
+test("a malformed CSS string cannot hide the next rule's image URL from masking", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const { image, events } = await page.evaluate(() => {
+		const tile = document.body.appendChild(document.createElement("article"));
+		tile.hidden = true;
+		const sheet = document.head.appendChild(document.createElement("style"));
+		sheet.textContent =
+			'.a{content:"unfinished\n}article{background-image:url(/accounts/737/photo?private-secret)}';
+		const image = getComputedStyle(tile).backgroundImage;
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.record({
+				maskPath: (path) => path.replace("737", "*"),
+				emit: (event) => events.push(event),
+			})
+			.stop();
+		return { image, events };
+	});
+	expect(image).toContain("/accounts/737/photo?private-secret");
+	const file = encodeRecount({ kind: "replay", events });
+	expect(file).toContain("/accounts/*/photo");
+	expect(file).not.toMatch(/private-secret|accounts\/737/);
+});
+
 test("a second edit after blur survives an identical mask without duplicating change events", async ({
 	page,
 }) => {
@@ -1205,6 +1324,10 @@ test("change-only input records the final masked length on change and when hidde
 }) => {
 	await loadApp(page);
 	await page.evaluate(() => {
+		document.body.dataset.replayLabel = "checkout";
+		document.addEventListener("input", () => {
+			document.body.dataset.replayLabel = "checkout";
+		});
 		window.checkoutEvents = [];
 		window.checkoutRecorder = window.replayApp.record({
 			recordInputs: "change",
@@ -1230,6 +1353,197 @@ test("change-only input records the final masked length on change and when hidde
 		)
 	).toEqual(["****", "*******"]);
 	expect(JSON.stringify(events)).not.toContain("road");
+});
+
+for (const mode of [true, "change"] as const) {
+	test(`controlled fields keep the source of each edit with recordInputs=${mode}`, async ({
+		page,
+	}) => {
+		await loadApp(page);
+		await page.evaluate((recordInputs) => {
+			document.body.innerHTML =
+				'<input data-replay-label="code"><article></article>';
+			const code = document.querySelector("input");
+			const message = document
+				.querySelector("article")
+				?.attachShadow({ mode: "open" })
+				.appendChild(document.createElement("input"));
+			if (!code || !message) {
+				throw new Error("Missing fields");
+			}
+			code.oninput = () => {
+				code.value = code.value.toUpperCase();
+				code.dispatchEvent(new Event("change", { bubbles: true }));
+			};
+			message.dataset.replayLabel = "message";
+			message.oninput = (event) => {
+				event.stopPropagation();
+				message.value = message.value.split("").join("-");
+			};
+			message.onkeydown = (event) => {
+				if (event.key === "Enter") {
+					message.remove();
+				}
+			};
+			window.checkoutEvents = [];
+			window.checkoutRecorder = window.replayApp.record({
+				recordInputs,
+				emit: (e) => window.checkoutEvents.push(e),
+			});
+		}, mode);
+		const input = page.locator("input").first();
+		await input.pressSequentially("abc");
+		const beforeBlur = await page.evaluate(
+			() =>
+				window.checkoutEvents.filter((e) => e.type === 3 && e.data.source === 5)
+					.length
+		);
+		await input.blur();
+		await input.evaluate((field) => {
+			if (field instanceof HTMLInputElement) {
+				field.value = "xyz";
+			}
+		});
+		const message = page.locator("input").last();
+		await message.pressSequentially("hi");
+		await message.press("Enter");
+		const events = await page.evaluate(() => {
+			window.checkoutRecorder.stop();
+			return window.checkoutEvents;
+		});
+		const edits = [...extractTimeline(events)].flatMap((e) =>
+			e.kind === "input" ? [[e.target?.label, e.userTriggered]] : []
+		);
+		const raw = events.flatMap((e) =>
+			e.type === 3 && e.data.source === 5 ? [e.data.text] : []
+		);
+		expect({ beforeBlur, edits, raw }).toEqual({
+			beforeBlur: mode === true ? 3 : 0,
+			edits: [
+				...(mode === true
+					? [
+							["code", true],
+							["code", true],
+						]
+					: []),
+				["code", true],
+				["code", false],
+				...(mode === true ? [["message", true]] : []),
+				["message", true],
+			],
+			raw:
+				mode === true
+					? ["*", "**", "***", "***", "*", "***"]
+					: ["***", "***", "***"],
+		});
+	});
+}
+
+test("change-only capture registers a new checkbox before its synchronous change", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const events = await page.evaluate(() => {
+		const log: ReplayEvent[] = [];
+		const rec = window.replayApp.record({
+			recordPointer: false,
+			recordInputs: "change",
+			emit: (e) => log.push(e),
+		});
+		const field = document.createElement("input");
+		field.type = "checkbox";
+		field.dataset.replayLabel = "save";
+		document.body.append(field);
+		field.click();
+		rec.stop();
+		return log;
+	});
+	expect(
+		[...extractTimeline(events)].filter((e) => e.kind === "input")
+	).toMatchObject([
+		{ target: { label: "save" }, checked: true, userTriggered: true },
+	]);
+});
+
+test("a change-only edit keeps its original context unless the field becomes private", async ({
+	page,
+}) => {
+	await loadApp(page);
+	for (const scenario of [
+		"refresh",
+		"shadow",
+		"relabel",
+		"block",
+		"handler",
+	] as const) {
+		await page.evaluate((action) => {
+			document.body.innerHTML =
+				'<article data-replay-label="north"><div></div></article><article data-replay-label="south"></article><aside></aside>';
+			const host = document.querySelector("div");
+			if (!host) {
+				throw new Error("Missing host");
+			}
+			const root =
+				action === "shadow" ? host.attachShadow({ mode: "open" }) : host;
+			root.innerHTML = '<input data-replay-label="name">';
+			if (action === "handler") {
+				document.addEventListener(
+					"input",
+					() => {
+						document
+							.querySelector("aside")
+							?.setAttribute("data-replay-block", "");
+					},
+					{ capture: true, once: true }
+				);
+			}
+			window.checkoutEvents = [];
+			window.checkoutRecorder = window.replayApp.record({
+				recordInputs: "change",
+				emit: (event) => window.checkoutEvents.push(event),
+			});
+		}, scenario);
+		await page.locator("input").fill("secret");
+		const events = await page.evaluate(async (action) => {
+			const [north, south] = document.querySelectorAll("article");
+			if (!north || !south) {
+				throw new Error("Missing panels");
+			}
+			const host = north.querySelector("div");
+			if (!host) {
+				throw new Error("Missing host");
+			}
+			if (action === "refresh") {
+				document.querySelector("aside")?.setAttribute("data-replay-block", "");
+				south.append(...host.childNodes);
+			} else if (action === "relabel") {
+				north.dataset.replayLabel = "east";
+			} else if (action !== "handler") {
+				if (action === "block") {
+					host.className = "rr-block";
+				}
+				south.append(host);
+			}
+			await Promise.resolve();
+			window.checkoutRecorder.stop();
+			return window.checkoutEvents;
+		}, scenario);
+		expect(JSON.stringify(events)).not.toContain("secret");
+		const trace = [...extractTimeline(events, { includeContext: true })];
+		expect(
+			trace.flatMap((e) =>
+				e.kind === "input" && e.userTriggered ? [e.target?.context] : []
+			),
+			scenario
+		).toEqual(scenario === "block" ? [] : ["north"]);
+		if (scenario === "refresh" || scenario === "handler") {
+			expect(
+				trace.flatMap((e) =>
+					e.kind === "snapshot" || e.kind === "input" ? [e.kind] : []
+				)
+			).toEqual(["snapshot", "input", "snapshot"]);
+		}
+	}
 });
 
 test("numeric displays and SVG references update without exposing form values or link fragments", async ({
@@ -1454,6 +1768,7 @@ test("form field names cannot redirect traversal or hide submits and resets", as
 			"nodeType",
 			"localName",
 			"namespaceURI",
+			"isConnected",
 			"parentNode",
 			"firstChild",
 			"nextSibling",
@@ -1486,9 +1801,21 @@ test("form field names cannot redirect traversal or hide submits and resets", as
 		field.value = "secret";
 		form.requestSubmit();
 		form.reset();
+		field.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
 		field.click();
 		headless.stop();
 		recorder.stop();
+		const detached: ReplayEvent[] = [];
+		const wrapper = document.body.appendChild(
+			document.createElement("section")
+		);
+		wrapper.append(form);
+		const removal = window.replayApp.recordDOM({
+			emit: (e) => detached.push(e),
+		});
+		form.className = "rr-block";
+		wrapper.remove();
+		removal.stop();
 		const player = window.replayApp.createPlayer({
 			root: document.body,
 			events,
@@ -1497,6 +1824,9 @@ test("form field names cannot redirect traversal or hide submits and resets", as
 		const doc = document.querySelector("iframe")?.contentDocument;
 		const state = {
 			actions,
+			removes: detached.flatMap((e) =>
+				e.type === 3 && e.data.source === 0 ? e.data.removes : []
+			).length,
 			fields: doc?.querySelectorAll("form input").length,
 			value: doc?.querySelector<HTMLInputElement>("form input")?.value,
 			order: !!doc?.querySelector("form.edited:not([hidden]) + footer + aside"),
@@ -1510,7 +1840,8 @@ test("form field names cannot redirect traversal or hide submits and resets", as
 	});
 	expect(result).toEqual({
 		actions: ["submit/form/delivery", "reset/form/delivery"],
-		fields: 13,
+		fields: 14,
+		removes: 1,
 		value: "*",
 		order: true,
 		hover: true,
@@ -2019,6 +2350,85 @@ test("abort discards pending stylesheet edits and adoptions", async ({
 	expect(afterAbort).toBe(0);
 });
 
+test("in-place stylesheet edits apply to both roots and release the browser hooks", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML = "<span>One</span><article></article>";
+		const shadow = document
+			.querySelector("article")
+			?.attachShadow({ mode: "open" });
+		if (!shadow) {
+			throw new Error("Missing host");
+		}
+		shadow.innerHTML = "<span>Two</span>";
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync("span{color:rgb(12,34,56)}");
+		const other = new CSSStyleSheet();
+		other.replaceSync("span{color:rgb(65,43,21)}");
+		const hooks = () =>
+			[Document.prototype, ShadowRoot.prototype].flatMap((proto) => {
+				const property = Object.getOwnPropertyDescriptor(
+					proto,
+					"adoptedStyleSheets"
+				);
+				return [property?.get, property?.set];
+			});
+		const original = hooks();
+		const events: ReplayEvent[] = [];
+		const rec = window.replayApp.record({ emit: (e) => events.push(e) });
+		const abort = new AbortController();
+		const second: ReplayEvent[] = [];
+		window.replayApp.record({
+			emit: (e) => second.push(e),
+			signal: abort.signal,
+		});
+		for (const root of [document, shadow]) {
+			root.adoptedStyleSheets.push(sheet);
+		}
+		await Promise.resolve();
+		const first = events.slice();
+		sheet.insertRule("span{padding-top:7px}", 1);
+		await Promise.resolve();
+		const edited = events.slice();
+		for (const root of [document, shadow]) {
+			root.adoptedStyleSheets.splice(0, 1, other);
+		}
+		abort.abort();
+		rec.stop();
+		const released = hooks().every((fn, i) => fn === original[i]);
+		const results = [first, edited, second, events].map((log) => {
+			const player = window.replayApp.createPlayer({
+				root: document.body,
+				events: log,
+			});
+			player.seek(player.duration);
+			const doc = document.querySelector("iframe")?.contentDocument;
+			const styles = [doc, doc?.querySelector("article")?.shadowRoot].map(
+				(root) => {
+					const el = root?.querySelector("span");
+					const style = el && doc?.defaultView?.getComputedStyle(el);
+					return [style?.color, style?.paddingTop];
+				}
+			);
+			player.destroy();
+			return styles;
+		});
+		return { results, released };
+	});
+	const original = ["rgb(12, 34, 56)", "0px"];
+	const edited = ["rgb(12, 34, 56)", "7px"];
+	const replaced = ["rgb(65, 43, 21)", "0px"];
+	expect(result).toEqual({
+		released: true,
+		results: [original, edited, edited, replaced].map((values) => [
+			values,
+			values,
+		]),
+	});
+});
+
 test("reusing a shared sheet sends one definition and keeps every copy current", async ({
 	page,
 }) => {
@@ -2306,10 +2716,24 @@ test("appended snapshots distinguish late mouse batches from touch and resize", 
 					: rect.left + rect.width / 2 - frame.getBoundingClientRect().left
 			);
 		}
+		const start = player.duration;
+		player.append([
+			{ ...snapshot, timestamp: start + 10 },
+			{
+				type: 3,
+				timestamp: start + 20,
+				data: { source: 1, positions: [{ id, x: 101, y: 7, timeOffset: -40 }] },
+			},
+			{ ...snapshot, timestamp: start + 30 },
+		]);
+		for (const offset of [15, 30]) {
+			player.seek(start + offset);
+			visible.push(marker.hidden ? null : marker.getBoundingClientRect().x);
+		}
 		player.destroy();
 		return visible;
 	});
-	expect(markers).toEqual([70, null, null, null]);
+	expect(markers).toEqual([70, null, null, null, null, null]);
 });
 
 test("cursor and scroll follow playback time across edits, seeks, and idle gaps", async ({
@@ -2600,6 +3024,65 @@ test("delayed pointer batches straddle edits without moving the edits or crossin
 		[110, ""],
 	];
 	expect(result).toEqual([positions, positions]);
+});
+
+test("keyboard and scripted clicks keep the target without moving the pointer to the origin", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<button data-replay-label="corner" style="position:fixed;top:0;left:0;border-radius:0">Menu</button><button style="margin:64px" data-replay-label="apply">Apply</button>';
+		window.checkoutEvents = [];
+		window.timeline = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+		window.activityRecorder = window.replayApp.recordHeadless({
+			emit: (event) => window.timeline.push(event),
+		});
+	});
+	await page.mouse.click(0, 0);
+	await page.mouse.move(342, 213);
+	const apply = page.getByText("Apply");
+	await apply.press("Enter");
+	await apply.press("Space");
+	const result = await page.evaluate(() => {
+		document.querySelectorAll("button")[1]?.click();
+		window.checkoutRecorder.stop();
+		window.activityRecorder.stop();
+		const { createPlayer, extractTimeline, encodeReplay, decodeReplay } =
+			window.replayApp;
+		const events = decodeReplay(encodeReplay(window.checkoutEvents));
+		const clicks = (trace: Iterable<TimelineEvent>) =>
+			[...trace].flatMap((e) =>
+				e.kind === "click" ? [[e.target?.label, e.x ?? null, e.y ?? null]] : []
+			);
+		const player = createPlayer({ root: document.body, events });
+		player.seek(player.duration);
+		const frame = document.querySelector("iframe");
+		const dot = frame?.nextElementSibling?.getBoundingClientRect();
+		if (!frame || !dot) {
+			throw new Error("Missing pointer");
+		}
+		const bounds = frame.getBoundingClientRect();
+		player.destroy();
+		return {
+			saved: clicks(extractTimeline(events)),
+			live: clicks(window.timeline),
+			point: [
+				dot.left + dot.width / 2 - bounds.left,
+				dot.top + dot.height / 2 - bounds.top,
+			],
+		};
+	});
+	const clicks = [
+		["corner", 0, 0],
+		["apply", null, null],
+		["apply", null, null],
+		["apply", null, null],
+	];
+	expect(result).toEqual({ saved: clicks, live: clicks, point: [342, 213] });
 });
 
 test("batched moves keep their timing and cross controls smoothly without hovering early", async ({
@@ -2950,6 +3433,44 @@ test("late samples correct a previewed pointer without replacing the page at a t
 		50 - (70 * 50) / 90,
 		1
 	);
+});
+
+test("a queued scroll never reads positions from a later consent gap", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	const result = await page.evaluate(() => {
+		let allowed = true;
+		const pane = document.body.appendChild(document.createElement("section"));
+		pane.style.cssText = "height:50px;overflow:auto";
+		pane.innerHTML = '<div style="height:1000px"></div>';
+		const saved: ReplayEvent[] = [];
+		const live: TimelineEvent[] = [];
+		const visual = window.replayApp.record({
+			active: () => allowed,
+			emit: (e) => saved.push(e),
+		});
+		const headless = window.replayApp.recordHeadless({
+			active: () => allowed,
+			emit: (e) => live.push(e),
+		});
+		for (const y of [10, 20, 900]) {
+			allowed = y !== 900;
+			pane.scrollTop = y;
+			pane.dispatchEvent(new Event("scroll"));
+		}
+		allowed = true;
+		visual.stop();
+		headless.stop();
+		return { live, saved };
+	});
+	for (const timeline of [result.live, [...extractTimeline(result.saved)]]) {
+		expect(timeline.flatMap((e) => (e.kind === "scroll" ? [e.y] : []))).toEqual(
+			[10, 20]
+		);
+	}
 });
 
 test("stopping saves the last pointer and every scrolled pane, aborting discards pending motion", async ({
@@ -4189,7 +4710,13 @@ test("batched movement, media and scroll use the section label at capture time",
 	await page.clock.pauseAt(1_800_000_010_000);
 	await page.evaluate(() => {
 		document.body.innerHTML =
-			'<article data-replay-label="north"><button>Play</button><video></video></article>';
+			'<article data-replay-label="north"><button>Play</button><video></video><div></div></article>';
+		const pane = document.createElement("section");
+		pane.dataset.replayLabel = "invoices";
+		document
+			.querySelector("article div")
+			?.attachShadow({ mode: "open" })
+			.append(pane);
 		window.checkoutEvents = [];
 		window.timeline = [];
 		window.checkoutRecorder = window.replayApp.record({
@@ -4203,14 +4730,25 @@ test("batched movement, media and scroll use the section label at capture time",
 	});
 	const button = page.locator("button");
 	await button.dispatchEvent("pointermove", { clientX: 10 });
-	await page.clock.runFor(60);
+	await page.clock.runFor(20);
 	await button.dispatchEvent("pointermove", { clientX: 20 });
+	const moveCount = () =>
+		page.evaluate(
+			() => window.timeline.filter((e) => e.kind === "move").length
+		);
+	expect(await moveCount()).toBe(1);
+	await page.evaluate(() => {
+		document
+			.querySelector("article")
+			?.setAttribute("data-replay-label", "west");
+	});
 	await page.clock.runFor(60);
+	expect(await moveCount()).toBe(2);
 	const { events, live } = await page.evaluate(async () => {
 		const panel = document.querySelector("article");
-		if (!panel) throw new Error("Missing panel");
-		panel.dataset.replayLabel = "west";
-		await Promise.resolve();
+		if (!panel) {
+			throw new Error("Missing panel");
+		}
 		panel.dataset.replayLabel = "south";
 		panel
 			.querySelector("button")
@@ -4222,6 +4760,16 @@ test("batched movement, media and scroll use the section label at capture time",
 		panel.querySelector("video")?.dispatchEvent(new Event("play"));
 		panel.dataset.replayLabel = "north";
 		panel.querySelector("button")?.dispatchEvent(new Event("scroll"));
+		panel.dataset.replayLabel = "west";
+		panel.querySelector("button")?.dispatchEvent(new Event("scroll"));
+		panel.dataset.replayLabel = "south";
+		const pane = panel.querySelector("div")?.shadowRoot?.firstElementChild;
+		if (!pane) {
+			throw new Error("Missing pane");
+		}
+		pane.dispatchEvent(new Event("scroll"));
+		pane.dispatchEvent(new Event("scroll"));
+		panel.dataset.replayLabel = "east";
 		window.checkoutRecorder.stop();
 		window.activityRecorder.stop();
 		return { events: window.checkoutEvents, live: window.timeline };
@@ -4245,6 +4793,126 @@ test("batched movement, media and scroll use the section label at capture time",
 			["move", "south"],
 			["play", "east"],
 			["scroll", "north"],
+			["scroll", "west"],
+			...(trace === saved
+				? [
+						["scroll", "south"],
+						["scroll", "south"],
+					]
+				: []),
+		]);
+	}
+});
+
+test("unrelated list replacements keep pointer and scroll sampling intact", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	const motion = await page.evaluate(async () => {
+		const pane = document.body.appendChild(document.createElement("section"));
+		const list = document.body.appendChild(document.createElement("aside"));
+		list.append("first");
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		for (let x = 0; x < 10; x++) {
+			pane.dispatchEvent(
+				new PointerEvent("pointermove", { clientX: x, bubbles: true })
+			);
+			pane.dispatchEvent(new Event("scroll"));
+			list.replaceChildren(String(x));
+			list.dataset.replayLabel = String(x);
+			await Promise.resolve();
+		}
+		recorder.stop();
+		return events.flatMap((e) => {
+			if (e.type !== 3) {
+				return [];
+			}
+			if (e.data.source === 3) {
+				return ["scroll"];
+			}
+			if (e.data.source === 1) {
+				return e.data.positions.map((p) => `move ${p.x}`);
+			}
+			return [];
+		});
+	});
+	expect(motion).toEqual(["move 0", "scroll", "move 9", "scroll"]);
+});
+
+test("queued samples keep their controls across relabeling, text drags and menu removal", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	await page.evaluate(() => {
+		document.body.innerHTML =
+			'<article data-replay-label="north"><button data-replay-label="copy">Copy</button></article>';
+		window.checkoutEvents = [];
+		window.timeline = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (e) => window.checkoutEvents.push(e),
+		});
+		window.activityRecorder = window.replayApp.recordHeadless({
+			recordMovement: true,
+			includeContext: true,
+			emit: (e) => window.timeline.push(e),
+		});
+		document.querySelector("button")?.dispatchEvent(new Event("scroll"));
+	});
+	await page.clock.runFor(20);
+	await page.evaluate(() => {
+		document.querySelector("button")?.dispatchEvent(new Event("scroll"));
+	});
+	await page.clock.runFor(10);
+	await page.evaluate(() =>
+		document.querySelector("article")?.setAttribute("data-replay-label", "west")
+	);
+	const scrollCount = () =>
+		page.evaluate(
+			() => window.timeline.filter((e) => e.kind === "scroll").length
+		);
+	expect(await scrollCount()).toBe(1);
+	await page.clock.runFor(70);
+	expect(await scrollCount()).toBe(2);
+	await page.evaluate(() => {
+		document
+			.querySelector("button")
+			?.firstChild?.dispatchEvent(
+				new MouseEvent("drag", { bubbles: true, clientX: 2 })
+			);
+	});
+	await page.clock.runFor(100);
+	const button = page.locator("button");
+	await button.dispatchEvent("pointermove", { clientX: 10 });
+	await page.clock.runFor(20);
+	await button.dispatchEvent("pointermove", { clientX: 30 });
+	await page.evaluate(() => document.querySelector("article")?.remove());
+	await page.clock.runFor(500);
+	const { live, events } = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		window.activityRecorder.stop();
+		return { live: window.timeline, events: window.checkoutEvents };
+	});
+	const saved = [
+		...extractTimeline(events, { includeContext: true, recordMovement: true }),
+	];
+	for (const trace of [saved, live]) {
+		expect(
+			trace.flatMap((e) =>
+				e.kind === "move" || e.kind === "drag" || e.kind === "scroll"
+					? [[e.kind, e.x, e.target?.tag, e.target?.label, e.target?.context]]
+					: []
+			)
+		).toEqual([
+			["scroll", 0, "button", "copy", "north"],
+			["scroll", 0, "button", "copy", "north"],
+			["drag", 2, "button", "copy", "west"],
+			["move", 10, "button", "copy", "west"],
+			["move", 30, "button", "copy", "west"],
 		]);
 	}
 });
@@ -4259,7 +4927,7 @@ test("a collapsed disclosure shows summary updates but hides previous results un
 		const current = summary.appendChild(document.createElement("span"));
 		current.role = "status";
 		const old = panel
-			.appendChild(document.createElement("div"))
+			.appendChild(document.createElement("summary"))
 			.appendChild(document.createElement("p"));
 		old.role = "alert";
 		const saved: ReplayEvent[] = [];
@@ -4274,6 +4942,11 @@ test("a collapsed disclosure shows summary updates but hides previous results un
 		panel.open = false;
 		current.dataset.replayLabel = "ready";
 		old.dataset.replayLabel = "replaced";
+		await Promise.resolve();
+		summary.remove();
+		await Promise.resolve();
+		panel.prepend(summary);
+		old.dataset.replayLabel = "stale";
 		recorder.stop();
 		return saved;
 	});
@@ -4282,7 +4955,7 @@ test("a collapsed disclosure shows summary updates but hides previous results un
 		trace.flatMap((e) =>
 			e.kind === "changes" ? (e.notices?.map((n) => n.label) ?? []) : []
 		)
-	).toEqual(["pending", "outdated", "ready"]);
+	).toEqual(["pending", "outdated", "ready", "replaced", "ready"]);
 });
 
 test("the timeline follows the dialogs a user opens while other decisions preload", async ({
@@ -4602,6 +5275,53 @@ test("a selection delivery failure during startup releases the field setters", a
 	});
 });
 
+test("a vetoed privacy refresh stops once before editing the old snapshot", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML =
+			"<section>Public</section><article><p>A</p></article>";
+		const article = document.querySelector("article");
+		const section = document.querySelector("section");
+		if (!article || !section) {
+			throw new Error("Missing panel");
+		}
+		const log: ReplayEvent[] = [];
+		let approvals = 0;
+		const errors: string[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => log.push(event),
+			beforeSnapshot: () => ++approvals === 1,
+			onError: (error) => errors.push(String(error)),
+			maskText: false,
+		});
+		section.className = "rr-block";
+		section.textContent = "private-after-block";
+		article.firstChild?.remove();
+		const next = article.appendChild(document.createElement("button"));
+		next.textContent = "B";
+		await Promise.resolve();
+		next.textContent = "updated";
+		next.click();
+		section.click();
+		recorder.snapshot();
+		recorder.stop();
+		return {
+			approvals,
+			errors,
+			types: log.map((e) => e.type),
+			leaked: JSON.stringify(log).includes("private-after-block"),
+		};
+	});
+	expect(result).toEqual({
+		approvals: 2,
+		errors: [expect.stringMatching(/privacy/i)],
+		types: [4, 2],
+		leaked: false,
+	});
+});
+
 test("a snapshot veto keeps the observer, but a failing hook releases it", async ({
 	page,
 }) => {
@@ -4721,7 +5441,39 @@ test("headless and visual observers detach independently and recover after a fai
 	expect(JSON.stringify(result)).not.toContain("private-");
 });
 
-test("headless movement drains pending samples at stop and discards them at abort", async ({
+test("headless moves precede validation, route changes and connection events", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	const trace = await page.evaluate(() => {
+		const field = document.body.appendChild(document.createElement("input"));
+		field.required = true;
+		const events: TimelineEvent[] = [];
+		const recorder = window.replayApp.recordHeadless({
+			emit: (event) => events.push(event),
+			recordMovement: true,
+		});
+		function move(x: number) {
+			field.dispatchEvent(
+				new PointerEvent("pointermove", { bubbles: true, clientX: x })
+			);
+		}
+		move(1);
+		move(2);
+		field.checkValidity();
+		move(3);
+		history.pushState(null, "", "/verify");
+		move(4);
+		window.dispatchEvent(new Event("offline"));
+		recorder.stop();
+		return events.map((e) => (e.kind === "move" ? e.x : e.kind));
+	});
+	expect(trace).toEqual(["page", 1, 2, "invalid", 3, "page", 4, "connection"]);
+});
+
+test("headless movement drains at stop and drops samples after abort or blocking", async ({
 	page,
 }) => {
 	await loadApp(page);
@@ -4732,7 +5484,10 @@ test("headless movement drains pending samples at stop and discards them at abor
 		if (!target) {
 			throw new Error("Missing target");
 		}
-		function run(button: HTMLButtonElement, discard: boolean) {
+		function run(
+			button: HTMLButtonElement,
+			action: "stop" | "abort" | "block"
+		) {
 			const log: TimelineEvent[] = [];
 			const c = new AbortController();
 			const rec = window.replayApp.recordHeadless({
@@ -4745,16 +5500,19 @@ test("headless movement drains pending samples at stop and discards them at abor
 					new PointerEvent("pointermove", { clientX: x, bubbles: true })
 				);
 			}
-			if (discard) {
+			if (action === "abort") {
 				c.abort();
+			}
+			if (action === "block") {
+				button.classList.add("rr-block");
 			}
 			rec.stop();
 			rec.stop();
 			return log.filter((e) => e.kind === "move").map((e) => e.x);
 		}
-		return [run(target, false), run(target, true)];
+		return [run(target, "stop"), run(target, "abort"), run(target, "block")];
 	});
-	expect(result).toEqual([[11, 31], [11]]);
+	expect(result).toEqual([[11, 31], [11], [11]]);
 });
 
 test("frame controls created by the parent keep clicks, movement and input", async ({
@@ -4802,6 +5560,100 @@ test("frame controls created by the parent keep clicks, movement and input", asy
 	expect(
 		actions.some((e) => e.kind === "move" && e.target?.label === "reserve")
 	).toBe(true);
+});
+
+test("closing an embedded form commits pending edits, motion and scroll only while allowed", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.clock.install({ time: 1_800_000_000_000 });
+	await page.clock.pauseAt(1_800_000_010_000);
+	for (const action of ["remove", "block", "opt-out"] as const) {
+		await page.evaluate(() => {
+			document.body.innerHTML = "<aside><iframe></iframe></aside>";
+			const frame = document.querySelector("iframe")?.contentDocument;
+			if (!frame) {
+				throw new Error("Missing checkout");
+			}
+			frame.body.innerHTML = "<iframe></iframe>";
+			const doc = frame.querySelector("iframe")?.contentDocument;
+			if (!doc) {
+				throw new Error("Missing frame");
+			}
+			doc.body.innerHTML =
+				'<section data-replay-label="shipping"><input data-replay-label="address"><button data-replay-label="confirm">Save</button></section>';
+			window.checkoutEvents = [];
+			window.checkoutRecorder = window.replayApp.record({
+				recordInputs: "change",
+				recordIframes: true,
+				active: () => !document.body.hasAttribute("data-denied"),
+				emit: (e) => window.checkoutEvents.push(e),
+			});
+		});
+		await page
+			.frameLocator("iframe")
+			.frameLocator("iframe")
+			.locator("input")
+			.fill("private-address");
+		const events = await page.evaluate((action) => {
+			const panel = document.querySelector("aside");
+			const button = panel
+				?.querySelector("iframe")
+				?.contentDocument?.querySelector("iframe")
+				?.contentDocument?.querySelector("button");
+			if (!panel || !button) {
+				throw new Error("Missing embedded form");
+			}
+			for (const x of [1, 2, 3]) {
+				button.dispatchEvent(
+					new PointerEvent("pointermove", { bubbles: true, clientX: x })
+				);
+				button.dispatchEvent(new Event("scroll"));
+			}
+			if (action === "block") {
+				panel.className = "rr-block";
+			}
+			document.body.toggleAttribute("data-denied", action === "opt-out");
+			panel.remove();
+			window.checkoutRecorder.stop();
+			document.body.removeAttribute("data-denied");
+			return window.checkoutEvents;
+		}, action);
+		expect(JSON.stringify(events)).not.toContain("private-address");
+		const entries = [
+			...extractTimeline(events, {
+				includeContext: true,
+				recordMovement: true,
+			}),
+		];
+		const actions = entries.flatMap((e) => {
+			if (e.kind !== "move" && e.kind !== "input" && e.kind !== "scroll") {
+				return [];
+			}
+			return [
+				[
+					e.kind,
+					e.target?.label,
+					e.target?.context,
+					e.kind === "move" ? e.x : 0,
+				],
+			];
+		});
+		const first = [
+			["move", "confirm", "shipping", 1],
+			["scroll", "confirm", "shipping", 0],
+		];
+		expect(actions).toEqual(
+			action === "remove"
+				? [
+						...first,
+						["move", "confirm", "shipping", 3],
+						["scroll", "confirm", "shipping", 0],
+						["input", "address", "shipping", 0],
+					]
+				: first
+		);
+	}
 });
 
 test("private regions cover nested frame documents, edits and interactions", async ({

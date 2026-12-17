@@ -163,8 +163,8 @@ export function cleanStyleUrls(
 		return style;
 	}
 	const tokens =
-		/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|((?:[-\w]|\\(?:[\da-f]{1,6}(?:\r\n|[\t\n\f\r ])?|.))+)(\()?|[()]/gis;
-	const bare = /(?:[^"'()\\]|\\.)*(?=\))/sy;
+		/\/\*.*?\*\/|"((?:[^"\\\r\n\f]|\\(?:\r\n|.))*)"?|'((?:[^'\\\r\n\f]|\\(?:\r\n|.))*)'?|((?:[-\w]|\\(?:[\da-f]{1,6}(?:\r\n|[\t\n\f\r ])?|.))+)(\()?|[()]/gis;
+	const bare = /(?:[^"'()\\]|\\.)*(?=\)|\\?$)/sy;
 	const resources: boolean[] = [];
 	let output = "";
 	let cursor = 0;
@@ -179,7 +179,8 @@ export function cleanStyleUrls(
 		cursor = end;
 	}
 	for (let match = tokens.exec(style); match; match = tokens.exec(style)) {
-		const [token, name, open] = match;
+		const [token, double, single, name, open] = match;
+		const quoted = double ?? single;
 		if (name && open) {
 			const fn = decodeCss(name).toLowerCase();
 			if (fn === "url") {
@@ -197,11 +198,8 @@ export function cleanStyleUrls(
 			resources.push(false);
 		} else if (token === ")") {
 			resources.pop();
-		} else if (
-			resources[resources.length - 1] &&
-			(token[0] === '"' || token[0] === "'")
-		) {
-			replace(match.index + 1, tokens.lastIndex - 1, token[0]);
+		} else if (quoted !== undefined && resources[resources.length - 1]) {
+			replace(match.index + 1, match.index + 1 + quoted.length, token[0]);
 		}
 	}
 	return output + style.slice(cursor);
@@ -230,6 +228,7 @@ export function ignoredAttribute(key: string) {
 		key === "srcdoc" ||
 		key === "selected" ||
 		key === "srcset" ||
+		key === "imagesrcset" ||
 		key === "ping" ||
 		key.startsWith("on")
 	);
@@ -267,7 +266,8 @@ function cleanAttributes(
 				input[name] = maskText(value);
 			} else if (URL_ATTRIBUTES.has(key)) {
 				if (
-					((svg && key === "href") || key === "xlink:href") &&
+					((svg && key === "href") ||
+						(key === "xlink:href" && (svg || !maskDisplayValues))) &&
 					LOCAL_RESOURCE.test(value)
 				) {
 					continue;

@@ -103,14 +103,14 @@ export function createPlaybackEngine(
 
 	let earliestDelayed = Infinity;
 	function indexEvent(event: ReplayEvent, earliestTime = duration) {
-		const at = Math.max(earliestTime, time(event));
+		const capturedAt = time(event);
+		const at = Math.max(earliestTime, capturedAt);
 		if (at < duration) {
 			earliestDelayed = Math.min(earliestDelayed, at);
 		}
 		duration = Math.max(duration, at);
 		const index = events.length;
-		const timed =
-			at > time(event) ? { ...event, timestamp: start + at } : event;
+		const timed = at > capturedAt ? { ...event, timestamp: start + at } : event;
 		events.push(timed);
 		if (!event.data) {
 			return;
@@ -128,7 +128,7 @@ export function createPlaybackEngine(
 				event.data.height !== viewport.height
 			) {
 				marker = undefined;
-				markerTime = at;
+				markerTime = capturedAt;
 			}
 			href = event.data.href;
 			viewport = event.data;
@@ -138,7 +138,7 @@ export function createPlaybackEngine(
 			if (source === SOURCE_VIEWPORT_RESIZE) {
 				viewport = data;
 				marker = undefined;
-				markerTime = at;
+				markerTime = capturedAt;
 			} else if (source === SOURCE_MUTATION && data.isAttachIframe) {
 				hasFrames = true;
 				marker = undefined;
@@ -147,7 +147,7 @@ export function createPlaybackEngine(
 				(source > SOURCE_MUTATION && source <= SOURCE_TOUCH_MOVE) ||
 				source === SOURCE_DRAG
 			) {
-				rememberCursor(data, at);
+				rememberCursor(data, capturedAt);
 				interactions.push(timed);
 			}
 		}
@@ -164,10 +164,14 @@ export function createPlaybackEngine(
 				(data.positions.length > 1 || data.positions[0]?.timeOffset)
 			) {
 				for (const point of data.positions) {
+					const timestamp = event.timestamp + (point.timeOffset || 0);
+					if (timestamp - start < Math.min(snapshotTime, markerTime)) {
+						continue;
+					}
 					indexEvent(
 						{
 							...event,
-							timestamp: event.timestamp + (point.timeOffset || 0),
+							timestamp,
 							data: { ...data, positions: [point] },
 						},
 						snapshotTime

@@ -1,3 +1,4 @@
+import { applyAdditions } from "./actions";
 import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
@@ -45,6 +46,7 @@ import {
 	nodeProperty,
 	scrollPosition,
 } from "./observers";
+import { ignoredAttribute } from "./privacy";
 
 export interface RenderOptions {
 	onResize?: (size: Viewport) => void;
@@ -308,14 +310,10 @@ export function createReplayRenderer(
 		const key = name.toLowerCase();
 		if (
 			!/^[a-z_:][a-z0-9._:-]*$/.test(key) ||
-			key.startsWith("on") ||
+			ignoredAttribute(key) ||
 			key.startsWith("rr_") ||
-			key === "srcdoc" ||
-			key === "selected" ||
 			key === "sandbox" ||
 			key === "autofocus" ||
-			key === "srcset" ||
-			key === "ping" ||
 			key === "action" ||
 			key === "formaction" ||
 			key === "is"
@@ -685,62 +683,22 @@ export function createReplayRenderer(
 		}
 	}
 
-	function insertNodes(adds: MutationData["adds"]) {
-		const waiting = new Map<number, MutationData["adds"]>();
-		const ready: MutationData["adds"] = [];
-		function insert(add: MutationData["adds"][number], defer: boolean) {
-			const { parentId, previousId, nextId, node } = add;
-			const host = nodes.get(parentId);
-			const anchor = nextId ?? previousId;
-			const sibling = anchor ? nodes.get(anchor) : undefined;
-			const missing = host ? (sibling ? undefined : anchor) : parentId;
-			if (defer && missing && missing > 0) {
-				const group = waiting.get(missing) ?? [];
-				group.push(add);
-				waiting.set(missing, group);
-				return;
-			}
-			if (!host) {
-				return;
-			}
-			const next =
-				nextId || !sibling ? sibling : nodeProperty(sibling, "nextSibling");
-			mount(host, node, next ?? undefined);
-			childrenChanged(host);
-			const dependents = waiting.get(node.id);
-			if (dependents) {
-				waiting.delete(node.id);
-				for (const dependent of dependents) {
-					ready.push(dependent);
-				}
-			}
-		}
-		for (const add of adds) {
-			insert(add, true);
-		}
-		for (const dependent of ready) {
-			insert(dependent, true);
-		}
-		if (!waiting.size) {
+	function insert({
+		parentId,
+		previousId,
+		nextId,
+		node,
+	}: MutationData["adds"][number]) {
+		const host = nodes.get(parentId);
+		if (!host) {
 			return;
 		}
-		const pending = new Set<number>();
-		for (const remaining of waiting.values()) {
-			for (const add of remaining) {
-				pending.add(add.node.id);
-			}
-		}
-		ready.length = 0;
-		for (const [id, group] of waiting) {
-			if (!pending.has(id)) {
-				for (const add of group) {
-					ready.push(add);
-				}
-			}
-		}
-		for (const dependent of ready) {
-			insert(dependent, false);
-		}
+		const anchor = nextId ?? previousId;
+		const sibling = anchor ? nodes.get(anchor) : undefined;
+		const next =
+			nextId || !sibling ? sibling : nodeProperty(sibling, "nextSibling");
+		mount(host, node, next ?? undefined);
+		childrenChanged(host);
 	}
 
 	function ruleTarget(sheet: CSSStyleSheet, path: number | number[] = 0) {
@@ -814,7 +772,7 @@ export function createReplayRenderer(
 					}
 				}
 				if (change.adds.length) {
-					insertNodes(change.adds);
+					applyAdditions(change.adds, nodes, insert);
 				}
 				for (const { id, attributes } of change.attributes) {
 					const el = getElement(id);
@@ -1066,7 +1024,7 @@ export function createReplayRenderer(
 			pointer?.id === undefined ? undefined : nodes.get(pointer.id);
 		if (pointer) {
 			hover(isElement(pointerTarget) ? pointerTarget : undefined);
-		} else if (hovered.length && !hovered[0]?.isConnected) {
+		} else if (hovered[0] && !nodeProperty(hovered[0], "isConnected")) {
 			hover(undefined);
 		}
 		for (const [target, options] of scrolls) {
@@ -1125,7 +1083,7 @@ export function createReplayRenderer(
 		apply,
 		getNode(id: number) {
 			const node = nodes.get(id);
-			return node?.isConnected ? node : undefined;
+			return node && nodeProperty(node, "isConnected") ? node : undefined;
 		},
 		move,
 		scrollOf,

@@ -25,7 +25,81 @@ import {
 	SOURCE_MEDIA_INTERACTION,
 	SOURCE_MOUSE_INTERACTION,
 } from "./codes";
-import type { IncrementalData, ReplayEvent } from "./events";
+import type {
+	IncrementalData,
+	MutationData,
+	ReplayEvent,
+	SerializedNode,
+} from "./events";
+
+type Additions = MutationData["adds"];
+
+function visitIds(root: SerializedNode, visit: (id: number) => void) {
+	const nodes = [root];
+	for (const node of nodes) {
+		visit(node.id);
+		if ("childNodes" in node) {
+			for (const child of node.childNodes) {
+				nodes.push(child);
+			}
+		}
+	}
+}
+
+export function applyAdditions(
+	adds: Additions,
+	nodes: ReadonlyMap<number, unknown>,
+	insert: (add: Additions[number]) => void
+) {
+	let index = 0;
+	for (const add of adds) {
+		const anchor = add.nextId ?? add.previousId;
+		if (
+			index + 1 < adds.length &&
+			(!nodes.has(add.parentId) || (anchor && anchor > 0 && !nodes.has(anchor)))
+		) {
+			break;
+		}
+		insert(add);
+		index++;
+	}
+	if (index === adds.length) {
+		return;
+	}
+
+	const ready = adds.slice(index);
+	const pending = new Map<number, Additions | null>();
+	for (const { node } of ready) {
+		visitIds(node, (id) => pending.set(id, null));
+	}
+	for (const add of ready) {
+		const dependency = pending.has(add.parentId)
+			? add.parentId
+			: (add.nextId ?? add.previousId);
+		if (dependency != null && pending.has(dependency)) {
+			const waiting = pending.get(dependency);
+			if (waiting) {
+				waiting.push(add);
+			} else {
+				pending.set(dependency, [add]);
+			}
+			continue;
+		}
+		insert(add);
+		visitIds(add.node, (id) => {
+			const waiting = pending.get(id);
+			pending.delete(id);
+			if (waiting) {
+				for (const item of waiting) {
+					ready.push(item);
+				}
+			}
+		});
+	}
+	if (pending.size) {
+		throw new TypeError("Cyclic recording hierarchy");
+	}
+}
 
 export type Movement = Extract<IncrementalData, { positions: unknown }>;
 

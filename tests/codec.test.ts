@@ -708,6 +708,48 @@ function mutation(data: Partial<MutationData>, timestamp = 101): ReplayEvent {
 	};
 }
 
+test("the first summary follows text anchors and previous-sibling insertions", () => {
+	function summary(id: number, label: string): SerializedNode {
+		return {
+			id,
+			type: 2,
+			tagName: "summary",
+			childNodes: [],
+			attributes: { role: "status", "data-replay-label": label },
+		};
+	}
+	const events = [
+		snapshot({
+			type: 2,
+			tagName: "details",
+			id: 1,
+			childNodes: [{ type: 3, id: 2, textContent: " " }, summary(3, "history")],
+		}),
+		mutation({
+			adds: [
+				{
+					parentId: 1,
+					previousId: 2,
+					nextId: null,
+					node: summary(4, "latest"),
+				},
+			],
+		}),
+		mutation({
+			removes: [
+				{ parentId: 1, id: 2 },
+				{ parentId: 1, id: 4 },
+			],
+		}),
+	];
+	const notices = [
+		...extractTimeline(events, { includeNotices: true }),
+	].flatMap((e) =>
+		e.kind === "changes" ? (e.notices?.map((n) => n.label) ?? []) : []
+	);
+	expect(notices).toEqual(["latest", "history"]);
+});
+
 test("cyclic notice ancestry rejects the recording instead of guessing visibility", () => {
 	const loop = mutation({
 		adds: [1, 2].map((id) => ({
@@ -745,7 +787,7 @@ test("a timeline honors blocked ancestors added out of order and expires the ent
 						type: 2,
 						tagName: "button",
 						attributes: { role: "status", "data-replay-label": "public" },
-						childNodes: [],
+						childNodes: [{ type: 3, id: 4, textContent: "not a label" }],
 					},
 				},
 				{
@@ -779,6 +821,23 @@ test("a timeline honors blocked ancestors added out of order and expires the ent
 		trace
 			.filter((e) => e.kind === "click")
 			.map((e) => [e.index, e.target?.label])
+	).toEqual([
+		[4, "public"],
+		[8, undefined],
+	]);
+	const drag: ReplayEvent = {
+		type: 3,
+		timestamp: 101,
+		data: { source: 12, positions: [{ id: 4, x: 30, y: 5, timeOffset: 0 }] },
+	};
+	const moves = extractTimeline(
+		events.map((e) => (e === action ? drag : e)),
+		{ recordMovement: true }
+	);
+	expect(
+		Array.from(moves).flatMap((e) =>
+			e.kind === "drag" ? [[e.index, e.target?.label]] : []
+		)
 	).toEqual([
 		[4, "public"],
 		[8, undefined],

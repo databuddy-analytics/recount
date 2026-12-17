@@ -155,6 +155,45 @@ describe("cleanRecorderEvent", () => {
 		expect(node).toMatchObject({ attributes: { href: expected } });
 	});
 
+	test("omits preload candidates and cleans URLs ending at the end of CSS", () => {
+		for (const start of [
+			"url(",
+			'url("',
+			"url('",
+			'image-set("',
+			"-webkit-image-set('",
+		]) {
+			const path = "/account/938/avatar.png";
+			const node = cleanElement(
+				element({
+					imagesrcset: path + "?token=private 2x",
+					style: "background:" + start + path + "?token=private",
+				}),
+				(value) => value.replace("938", "*")
+			);
+			expect(node.attributes).toEqual({
+				style: "background:" + start + "/account/*/avatar.png",
+			});
+		}
+	});
+
+	test("CSS recovers after a broken string and keeps escaped line continuations", () => {
+		for (const newline of ["\n", "\r", "\r\n", "\f"]) {
+			for (const quote of ['"', "'"]) {
+				const start = "content:" + quote + "unfinished";
+				const prefix = start + newline + ";background:";
+				const source = "/invitations/123/photo?token=private";
+				const masked = "/invitations/*/photo";
+				const images = (url: string) => `url(${url}),image-set("${url}" 1x)`;
+				const clean = (style: string) =>
+					cleanElement(element({ style }), maskInvitation).attributes?.style;
+				expect(clean(prefix + images(source))).toBe(prefix + images(masked));
+				const continued = start + "\\" + newline + "url(/literal?text)" + quote;
+				expect(clean(continued)).toBe(continued);
+			}
+		}
+	});
+
 	test("retains local SVG resources and strips tokens from external ones", () => {
 		const node = cleanElement(
 			element({

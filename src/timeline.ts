@@ -1,5 +1,6 @@
 import { BLOCK_CLASS } from "./observers";
 import {
+	applyAdditions,
 	discreteAction,
 	isMovement,
 	type Movement,
@@ -14,6 +15,7 @@ import {
 	EVENT_META,
 	NODE_DOCUMENT,
 	NODE_ELEMENT,
+	NODE_TEXT,
 	SOURCE_DRAG,
 	SOURCE_INPUT,
 	SOURCE_MEDIA_INTERACTION,
@@ -26,6 +28,7 @@ import {
 } from "./codes";
 import type {
 	IncrementalData,
+	MutationData,
 	ReplayEvent,
 	SerializedNode,
 	Viewport,
@@ -305,10 +308,22 @@ export function movement(
 	return { kind, nodeId: point.id, x: point.x, y: point.y, target };
 }
 
+interface Disclosure {
+	next: Map<number | null, number | null>;
+	previous: Map<number | null, number | null>;
+	summary?: Entry;
+}
+
+function link(panel: Disclosure, before: number | null, after: number | null) {
+	panel.next.set(before, after);
+	panel.previous.set(after, before);
+}
+
 interface Entry {
 	parent?: Entry;
 	shadow?: boolean;
 	children?: Set<number>;
+	disclosure?: Disclosure;
 	name?: string | null;
 	attrs?: Record<string, unknown>;
 	blocked?: boolean;
@@ -329,14 +344,15 @@ function wrappingLabel(entry: Entry) {
 	return;
 }
 
-function hidesNotices({ name, attrs, parent }: Entry) {
+function hidesNotices(entry: Entry) {
+	const { name, attrs, parent } = entry;
 	return (
 		attrs?.hidden != null ||
 		attrs?.["aria-hidden"] === "true" ||
 		(name === "dialog" && attrs?.open == null) ||
-		(parent?.name === "details" &&
+		(parent?.disclosure !== undefined &&
 			parent.attrs?.open == null &&
-			name !== "summary")
+			parent.disclosure.summary !== entry)
 	);
 }
 
@@ -344,10 +360,19 @@ function parentOf(entry: Entry) {
 	return entry.name ? entry.parent : undefined;
 }
 
-function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
+function targetIndex({
+	includeNotices,
+	includeContext,
+	recordMovement,
+}: TimelineOptions) {
 	const nodes = new Map<number, Entry>();
+	const textOwners = recordMovement ? new Map<number, Entry>() : undefined;
 	const pending = includeNotices
-		? { changed: new Set<number>(), revealed: new Set<number>() }
+		? {
+				changed: new Set<number>(),
+				revealed: new Set<number>(),
+				panels: new Set<Entry>(),
+			}
 		: undefined;
 
 	function entryFor(id: number) {
@@ -359,12 +384,45 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 		return entry;
 	}
 
-	function remove(id: number) {
-		nodes.get(id)?.parent?.children?.delete(id);
+	function refreshSummary(parent: Entry) {
+		const disclosure = parent.disclosure;
+		if (!disclosure) {
+			return;
+		}
+		let id = disclosure.next.get(null);
+		while (id != null) {
+			const child = nodes.get(id);
+			if (child?.name === "summary") {
+				if (child !== disclosure.summary && parent.attrs?.open == null) {
+					pending?.revealed.add(id);
+				}
+				disclosure.summary = child;
+				return;
+			}
+			id = disclosure.next.get(id);
+		}
+		disclosure.summary = undefined;
+	}
+
+	function remove(id: number, parentId?: number) {
+		const parent =
+			nodes.get(id)?.parent ??
+			(parentId === undefined ? undefined : nodes.get(parentId));
+		parent?.children?.delete(id);
+		const panel = parent?.disclosure;
+		if (parent && panel?.next.has(id)) {
+			link(panel, panel.previous.get(id) ?? null, panel.next.get(id) ?? null);
+			panel.previous.delete(id);
+			panel.next.delete(id);
+			if (nodes.get(id) === panel.summary) {
+				pending?.panels.add(parent);
+			}
+		}
 		const stack = [id];
 		for (let key = stack.pop(); key !== undefined; key = stack.pop()) {
 			const children = nodes.get(key)?.children;
 			nodes.delete(key);
+			textOwners?.delete(key);
 			if (children) {
 				for (const child of children) {
 					stack.push(child);
@@ -388,7 +446,7 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 				node.attrs ??= {};
 				if (live && value != null && node.attrs.open == null) {
 					node.children?.forEach((child) => {
-						if (nodes.get(child)?.name !== "summary") {
+						if (nodes.get(child) !== node.disclosure?.summary) {
 							pending.revealed.add(child);
 						}
 					});
@@ -424,11 +482,36 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 		}
 	}
 
-	function add(node: SerializedNode, parentId?: number) {
+	function rememberText(node: SerializedNode, owner: Entry) {
+		if (textOwners && node.type === NODE_TEXT) {
+			textOwners.set(node.id, owner);
+			(owner.children ??= new Set()).add(node.id);
+		}
+	}
+	function add(
+		node: SerializedNode,
+		parentId?: number,
+		nextId?: number | null,
+		previousId?: number | null
+	) {
+		const parent = parentId === undefined ? undefined : entryFor(parentId);
+		const panel = parent?.disclosure;
+		if (parent && panel && !panel.next.has(node.id)) {
+			const anchor =
+				nextId ?? (previousId != null ? panel.next.get(previousId) : null);
+			const after = anchor != null && panel.next.has(anchor) ? anchor : null;
+			link(panel, panel.previous.get(after) ?? null, node.id);
+			link(panel, node.id, after);
+			if (node.type === NODE_ELEMENT && node.tagName === "summary") {
+				pending?.panels.add(parent);
+			}
+		}
 		if (!("childNodes" in node)) {
+			if (parent) {
+				rememberText(node, parent);
+			}
 			return;
 		}
-		const parent = parentId === undefined ? undefined : entryFor(parentId);
 		if (node.type === NODE_DOCUMENT && parent?.children) {
 			for (const id of parent.children) {
 				if (nodes.get(id)?.name === null) {
@@ -449,6 +532,22 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 				entry.shadow = true;
 			}
 			entry.name = child.type === NODE_ELEMENT ? child.tagName : null;
+			if (pending && entry.name === "details") {
+				const panel: Disclosure = { previous: new Map(), next: new Map() };
+				let before: number | null = null;
+				for (const item of child.childNodes) {
+					if (panel.previous.has(item.id)) {
+						continue;
+					}
+					link(panel, before, item.id);
+					before = item.id;
+					if (item.type === NODE_ELEMENT && item.tagName === "summary") {
+						panel.summary ??= entryFor(item.id);
+					}
+				}
+				link(panel, before, null);
+				entry.disclosure = panel;
+			}
 			if (owner) {
 				(owner.children ??= new Set()).add(child.id);
 			}
@@ -462,6 +561,8 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 			for (const item of child.childNodes) {
 				if ("childNodes" in item) {
 					stack.push({ node: item, parent: entry });
+				} else if (textOwners) {
+					rememberText(item, entry);
 				}
 			}
 		}
@@ -505,7 +606,7 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 		return excluded;
 	}
 	function resolve(id: number) {
-		const start = nodes.get(id);
+		const start = nodes.get(id) ?? textOwners?.get(id);
 		return blocked(start)
 			? null
 			: nearestControl(start, parentOf, describe, includeContext);
@@ -514,7 +615,9 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 		if (!pending) {
 			return;
 		}
-		const { changed, revealed } = pending;
+		const { changed, revealed, panels } = pending;
+		panels.forEach(refreshSummary);
+		panels.clear();
 		for (const id of revealed) {
 			changed.add(id);
 			nodes.get(id)?.children?.forEach((child) => revealed.add(child));
@@ -550,7 +653,12 @@ function targetIndex({ includeNotices, includeContext }: TimelineOptions) {
 		changed.clear();
 		return result.length ? result : undefined;
 	}
-	return { add, remove, update, resolve, notices };
+	function insert(additions: MutationData["adds"]) {
+		applyAdditions(additions, nodes, ({ node, parentId, nextId, previousId }) =>
+			add(node, parentId, nextId, previousId)
+		);
+	}
+	return { add, insert, remove, update, resolve, notices };
 }
 
 export function* extractTimeline(
@@ -587,11 +695,11 @@ export function* extractTimeline(
 
 		const { data } = event;
 		if (data.source === SOURCE_MUTATION) {
-			for (const { id } of data.removes) {
-				targets.remove(id);
+			for (const { id, parentId } of data.removes) {
+				targets.remove(id, parentId);
 			}
-			for (const { node, parentId } of data.adds) {
-				targets.add(node, parentId);
+			if (data.adds.length) {
+				targets.insert(data.adds);
 			}
 			for (const { id, attributes } of data.attributes) {
 				targets.update(id, attributes);

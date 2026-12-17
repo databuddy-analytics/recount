@@ -5,6 +5,10 @@ export const BLOCK_CLASS = /(?:^|[\t\n\f\r ])rr-block(?:$|[\t\n\f\r ])/;
 export const MASK_CLASS = /(?:^|[\t\n\f\r ])rr-mask(?:$|[\t\n\f\r ])/;
 export const BLOCKED = "[data-replay-block],.rr-block";
 
+export function onAbort(signal: AbortSignal | undefined, cleanup: () => void) {
+	signal?.addEventListener("abort", cleanup, { once: true });
+}
+
 export function incrementalEvent(
 	data: IncrementalData,
 	timestamp = Date.now()
@@ -139,10 +143,10 @@ const observers = new WeakMap<
 	(listener: Listener, signal: AbortSignal) => void
 >();
 
-function observeProperty(
+export function observeProperty(
 	target: object,
 	key: string,
-	slot: "set" | "value",
+	slot: "get" | "set" | "value",
 	listener: Listener,
 	signal: AbortSignal
 ) {
@@ -150,7 +154,7 @@ function observeProperty(
 	if (
 		signal.aborted ||
 		!descriptor ||
-		!(slot === "set" ? descriptor.configurable : descriptor.writable)
+		!(slot === "value" ? descriptor.writable : descriptor.configurable)
 	) {
 		return;
 	}
@@ -182,19 +186,15 @@ function observeProperty(
 	}
 	function subscribe(callback: Listener, lifetime: AbortSignal) {
 		listeners.add(callback);
-		lifetime.addEventListener(
-			"abort",
-			() => {
-				listeners.delete(callback);
-				if (
-					!listeners.size &&
-					Object.getOwnPropertyDescriptor(target, key)?.[slot] === wrapped
-				) {
-					Reflect.defineProperty(target, key, { [slot]: method });
-				}
-			},
-			{ once: true }
-		);
+		onAbort(lifetime, () => {
+			listeners.delete(callback);
+			if (
+				!listeners.size &&
+				Object.getOwnPropertyDescriptor(target, key)?.[slot] === wrapped
+			) {
+				Reflect.defineProperty(target, key, { [slot]: method });
+			}
+		});
 	}
 	observers.set(wrapped, subscribe);
 	subscribe(listener, signal);
