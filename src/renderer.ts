@@ -83,9 +83,10 @@ export function createReplayRenderer(
 	const nodes = new Map<number, RecordedNode>();
 	const ids = new WeakMap<Node, number>();
 	const sheets = new Map<number, CSSStyleSheet>();
-	const pauseSheets = new Map<Document, CSSStyleSheet>();
+	const playbackSheets = new Map<Document, CSSStyleSheet>();
 	let paused = true;
 	const scrolls = new Map<Element | Document, ScrollToOptions>();
+	const pendingScrolls = new Set<Element | Document>();
 	const hovered: Element[] = [];
 	const changedStyles = new Set<Element>();
 	const inlineSheets = new Set<Element>();
@@ -98,6 +99,7 @@ export function createReplayRenderer(
 	let timestamp = 0;
 	let ripple: Animation | undefined;
 	let pointer: (Point & { id?: number; click?: boolean }) | undefined;
+	let framePoint: (Point & { id: number }) | undefined;
 	let selection: Selection | null = null;
 
 	function resize({ width, height }: Viewport) {
@@ -129,13 +131,22 @@ export function createReplayRenderer(
 		return isElement(node) ? node : undefined;
 	}
 
+	function playbackStyles() {
+		let rules = "*{overflow-anchor:none!important}";
+		if (paused) {
+			rules +=
+				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
+		}
+		return "CSSLayerBlockRule" in window ? `@layer{${rules}}` : rules;
+	}
+
 	function setPaused(value: boolean) {
 		if (paused === value) {
 			return;
 		}
 		paused = value;
-		for (const sheet of pauseSheets.values()) {
-			sheet.disabled = !paused;
+		for (const sheet of playbackSheets.values()) {
+			sheet.replaceSync(playbackStyles());
 		}
 	}
 
@@ -148,16 +159,11 @@ export function createReplayRenderer(
 		if (!win || !("adoptedStyleSheets" in root)) {
 			return;
 		}
-		let sheet = pauseSheets.get(owner);
+		let sheet = playbackSheets.get(owner);
 		if (!sheet) {
 			sheet = new win.CSSStyleSheet();
-			const pause =
-				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
-			sheet.replaceSync(
-				"CSSLayerBlockRule" in win ? `@layer{${pause}}` : pause
-			);
-			sheet.disabled = !paused;
-			pauseSheets.set(owner, sheet);
+			sheet.replaceSync(playbackStyles());
+			playbackSheets.set(owner, sheet);
 		}
 		root.adoptedStyleSheets = [...styles, sheet];
 	}
@@ -275,11 +281,17 @@ export function createReplayRenderer(
 	}
 
 	function unregisterTree(node: Node) {
+		if (isContainer(node)) {
+			scrolls.delete(node);
+		}
 		if (isDocument(node)) {
-			pauseSheets.delete(node);
+			playbackSheets.delete(node);
 		}
 		const id = ids.get(node);
 		if (id !== undefined && nodes.get(id) === node) {
+			if (framePoint?.id === id) {
+				framePoint = undefined;
+			}
 			nodes.delete(id);
 			playing.delete(id);
 		}
@@ -545,7 +557,7 @@ export function createReplayRenderer(
 					changedStyles.add(el);
 				}
 				if (rr_scrollLeft || rr_scrollTop) {
-					scrolls.set(el, {
+					queueScroll(el, {
 						left: Number(rr_scrollLeft || 0),
 						top: Number(rr_scrollTop || 0),
 					});
@@ -726,6 +738,11 @@ export function createReplayRenderer(
 		return !!rule && "style" in rule;
 	}
 
+	function queueScroll(target: Element | Document, options: ScrollToOptions) {
+		scrolls.set(target, { ...options, behavior: "instant" });
+		pendingScrolls.add(target);
+	}
+
 	function move(
 		scrolling: boolean,
 		point: { id: number; x: number; y: number }
@@ -736,7 +753,7 @@ export function createReplayRenderer(
 		}
 		const node = nodes.get(point.id);
 		if (isContainer(node)) {
-			scrolls.set(node, { top: point.y, left: point.x });
+			queueScroll(node, { top: point.y, left: point.x });
 		}
 	}
 
@@ -974,11 +991,13 @@ export function createReplayRenderer(
 		nodes.clear();
 		playing.clear();
 		sheets.clear();
-		pauseSheets.clear();
+		playbackSheets.clear();
 		scrolls.clear();
+		pendingScrolls.clear();
 		changedStyles.clear();
 		hovered.length = 0;
 		pointer = undefined;
+		framePoint = undefined;
 		selection = null;
 		cursor.hidden = true;
 		ripple?.cancel();
@@ -995,7 +1014,7 @@ export function createReplayRenderer(
 				if (marker) {
 					pointer = { x: marker.x, y: marker.y };
 				}
-				scrolls.set(frame.contentDocument, event.data.initialOffset);
+				queueScroll(frame.contentDocument, event.data.initialOffset);
 			} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 				applyChange(event.data);
 			}
@@ -1020,22 +1039,38 @@ export function createReplayRenderer(
 			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
 		}
 		changedStyles.clear();
+		if (pendingScrolls.size) {
+			pointer ??= framePoint;
+		}
 		const pointerTarget =
 			pointer?.id === undefined ? undefined : nodes.get(pointer.id);
+		const previousHover = hovered[0];
 		if (pointer) {
 			hover(isElement(pointerTarget) ? pointerTarget : undefined);
 		} else if (hovered[0] && !nodeProperty(hovered[0], "isConnected")) {
 			hover(undefined);
 		}
-		for (const [target, options] of scrolls) {
-			const position: ScrollToOptions = { ...options, behavior: "instant" };
+		const targets =
+			previousHover === hovered[0] ? pendingScrolls : scrolls.keys();
+		for (const target of targets) {
+			const position = scrolls.get(target);
+			if (!position) {
+				continue;
+			}
+			if (!position.left && !position.top) {
+				scrolls.delete(target);
+			}
 			if (isDocument(target)) {
 				target.defaultView?.scrollTo(position);
-			} else {
+			} else if (
+				pendingScrolls.has(target) ||
+				target.scrollTop !== position.top ||
+				target.scrollLeft !== position.left
+			) {
 				Reflect.apply(elementMethods.scrollTo, target, [position]);
 			}
 		}
-		scrolls.clear();
+		pendingScrolls.clear();
 		if (
 			!pointer ||
 			!Number.isFinite(pointer.x) ||
@@ -1044,7 +1079,14 @@ export function createReplayRenderer(
 			return;
 		}
 		let { x, y } = pointer;
-		let parent = pointerTarget?.ownerDocument?.defaultView?.frameElement;
+		const owner = isDocument(pointerTarget)
+			? pointerTarget
+			: pointerTarget && nodeProperty(pointerTarget, "ownerDocument");
+		let parent = owner?.defaultView?.frameElement;
+		framePoint =
+			parent && parent !== frame && pointer.id !== undefined
+				? { id: pointer.id, x, y }
+				: undefined;
 		while (parent && parent !== frame) {
 			const win = parent.ownerDocument.defaultView;
 			if (!win || !(parent instanceof win.HTMLIFrameElement)) {

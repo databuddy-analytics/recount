@@ -422,6 +422,34 @@ export function createPlaybackEngine(
 		skipSpeed = rate;
 	}
 
+	function rewindIndex(at: number, snapshot: number) {
+		const scrolls = new Set<number>();
+		let needsPointer = false;
+		for (let i = cursor - 1; i > snapshot; i--) {
+			const event = events[i];
+			if (event?.type !== EVENT_INCREMENTAL_SNAPSHOT) {
+				break;
+			}
+			const { data } = event;
+			const crossed = time(event) > at;
+			if (data.source === SOURCE_SCROLL) {
+				if (crossed) {
+					scrolls.add(data.id);
+				} else {
+					scrolls.delete(data.id);
+				}
+			} else if (isMovement(data) && data.positions.length) {
+				needsPointer = crossed;
+			} else {
+				break;
+			}
+			if (!needsPointer && !scrolls.size) {
+				return i;
+			}
+		}
+		return snapshot;
+	}
+
 	function seek(at: number) {
 		setSkipSpeed(0);
 		const before = upperBound(snapshots, at, (snapshot) => snapshot.at);
@@ -430,10 +458,10 @@ export function createPlaybackEngine(
 			return;
 		}
 		const last = events[cursor - 1];
-		if (
-			cursor <= snapshot.index ||
-			(last && cursor > snapshot.index + 1 && time(last) > at)
-		) {
+		if (last && cursor > snapshot.index + 1 && time(last) > at) {
+			cursor = rewindIndex(at, snapshot.index);
+		}
+		if (cursor <= snapshot.index) {
 			screen.resize(snapshot.viewport);
 			cursor = snapshot.index;
 			const opening = events[cursor++];

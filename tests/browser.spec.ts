@@ -1026,6 +1026,157 @@ test("rewinding through idle time preserves the page until an edit is crossed", 
 	});
 });
 
+test("scrubbing pointer batches keeps both panes in place when hover changes row height", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		const events: ReplayEvent[] = [];
+		const pane = `<section><header></header>${"<div>Row</div>".repeat(30)}</section>`;
+		document.body.innerHTML =
+			"<style>section{height:80px;overflow:auto}div,header{height:20px}section:hover header{height:40px}</style>" +
+			pane.repeat(2);
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push({ ...event, timestamp: 0 }),
+		});
+		for (const pane of document.querySelectorAll("section")) {
+			pane.dispatchEvent(new Event("scroll"));
+		}
+		recorder.stop();
+		const [first, second] = events.flatMap((event) =>
+			event.type === 3 && event.data.source === 3 ? [event.data.id] : []
+		);
+		if (!first || !second) {
+			throw new Error("Missing scroll targets");
+		}
+		const scroll = (timestamp: number, id: number, y: number): ReplayEvent => ({
+			type: 3,
+			timestamp,
+			data: { source: 3, id, x: 0, y },
+		});
+		events.push(
+			scroll(100, first, 120),
+			scroll(150, second, 180),
+			scroll(200, first, 240),
+			scroll(250, second, 360),
+			{
+				type: 3,
+				timestamp: 350,
+				data: {
+					source: 1,
+					positions: [
+						{ id: first, x: 10, y: 30, timeOffset: -300 },
+						{ id: second, x: 80, y: 130, timeOffset: -200 },
+						{ id: first, x: 160, y: 40, timeOffset: -100 },
+						{ id: second, x: 60, y: 130, timeOffset: 0 },
+					],
+				},
+			}
+		);
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		const frame = document.querySelector("iframe");
+		const cursor = frame?.nextElementSibling;
+		const doc = frame?.contentDocument;
+		if (!frame || !cursor || !doc) {
+			throw new Error("Missing replay frame");
+		}
+		const original = player.getNode(first);
+		const samples = [350, 250, 150, 125, 200, 50, 350, 0].map((at) => {
+			player.seek(at);
+			const rect = cursor.getBoundingClientRect();
+			const x = cursor.hasAttribute("hidden")
+				? null
+				: rect.x + rect.width / 2 - frame.getBoundingClientRect().x;
+			const panes = Array.from(doc.querySelectorAll("section"), (node) => [
+				node.scrollTop,
+				node.hasAttribute("data-rr-hover"),
+			]);
+			return { x, panes, reused: original === player.getNode(first) };
+		});
+		player.destroy();
+		return samples;
+	});
+	expect(result.map(({ x, panes }) => [x, ...panes])).toEqual([
+		[60, [240, false], [360, true]],
+		[160, [240, true], [360, false]],
+		[80, [180, false], [180, true]],
+		[62.5, [150, true], [150, false]],
+		[120, [240, false], [270, true]],
+		[10, [60, true], [60, false]],
+		[60, [240, false], [360, true]],
+		[null, [0, false], [0, false]],
+	]);
+	expect(result.slice(0, -1).every(({ reused }) => reused)).toBe(true);
+});
+
+test("hover can collapse and reopen panes with initial and recorded scroll offsets", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(() => {
+		document.body.innerHTML =
+			"<style>section{height:60px;overflow:auto}section div{height:500px}button:hover~section div{display:none}</style>" +
+			"<aside>View</aside><button>Collapse</button><section><div></div></section><section><div></div></section>";
+		const [first, second] = document.querySelectorAll("section");
+		if (!first || !second) {
+			throw new Error("Missing panes");
+		}
+		first.scrollTop = 120;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push({ ...event, timestamp: 0 }),
+		});
+		second.scrollTop = 150;
+		second.dispatchEvent(new Event("scroll"));
+		for (const target of document.querySelectorAll("aside,button")) {
+			target.dispatchEvent(new Event("scroll"));
+		}
+		recorder.stop();
+		const [, view, collapse] = events.flatMap((event) =>
+			event.type === 3 && event.data.source === 3 ? [event.data.id] : []
+		);
+		if (!view || !collapse) {
+			throw new Error("Missing hover targets");
+		}
+		events.push({
+			type: 3,
+			timestamp: 1500,
+			data: {
+				source: 1,
+				positions: [
+					{ id: view, x: 10, y: 10, timeOffset: -1000 },
+					{ id: collapse, x: 10, y: 30, timeOffset: -500 },
+					{ id: view, x: 10, y: 10, timeOffset: 0 },
+				],
+			},
+		});
+		const player = window.replayApp.createPlayer({
+			root: document.body,
+			events,
+		});
+		const doc = document.querySelector("iframe")?.contentDocument;
+		const offsets = [500, 1000, 500, 1000, 1500].map((time) => {
+			player.seek(time);
+			return Array.from(
+				doc?.querySelectorAll("section") ?? [],
+				(el) => el.scrollTop
+			);
+		});
+		player.destroy();
+		return offsets;
+	});
+	expect(result).toEqual([
+		[120, 150],
+		[0, 0],
+		[120, 150],
+		[0, 0],
+		[120, 150],
+	]);
+});
+
 test("snapshots preserve form masking, shadow text and independent style changes", async ({
 	page,
 }) => {
@@ -1183,6 +1334,85 @@ test("text edits keep whitespace and public changes, skipping identical masks", 
 			: []
 	);
 	expect(batches).toEqual([["* *", "two", "****"]]);
+});
+
+test("replacing a label keeps only visible text edits and follows moved text", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML =
+			'<main data-replay-unmask><b>Paid</b><i class="rr-mask">secret</i><em></em></main>';
+		const label = document.querySelector("b");
+		const hidden = document.querySelector("i");
+		const other = document.querySelector("em");
+		if (!label || !hidden || !other) {
+			throw new Error("Missing labels");
+		}
+		let timestamp = 0;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push({ ...event, timestamp }),
+		});
+		timestamp++;
+		label.textContent = "Paid";
+		hidden.textContent = "hidden";
+		await Promise.resolve();
+		timestamp++;
+		label.textContent = "Sent";
+		hidden.textContent = "new code";
+		await Promise.resolve();
+		timestamp++;
+		const sent = label.firstChild;
+		if (!sent || !hidden.firstChild) {
+			throw new Error("Missing text nodes");
+		}
+		hidden.firstChild.nodeValue = "temporary";
+		hidden.replaceChildren("new name");
+		label.replaceChildren("Done");
+		other.append(sent);
+		await Promise.resolve();
+		timestamp++;
+		sent.nodeValue = "Delivered";
+		hidden.replaceChildren("private");
+		const replaced = document.createTextNode("Closed");
+		label.replaceChildren(replaced);
+		replaced.remove();
+		label.append(replaced);
+		recorder.stop();
+		const app = window.replayApp;
+		const player = app.createPlayer({
+			root: document.body,
+			events: app.decodeReplay(app.encodeReplay(events)),
+		});
+		const states = [0, 2, 3, 4, 2].map((at) => {
+			player.seek(at);
+			return document.querySelector("iframe")?.contentDocument?.body
+				.textContent;
+		});
+		player.destroy();
+		const edits = [...app.extractTimeline(events)].flatMap((event) =>
+			event.kind === "changes"
+				? [[event.offsetMs, event.added, event.removed, event.text]]
+				: []
+		);
+		return { states, edits, json: JSON.stringify(events) };
+	});
+	expect(result.states).toEqual([
+		"Paid******",
+		"Sent*** ****",
+		"Done*** ****Sent",
+		"Closed*******Delivered",
+		"Sent*** ****",
+	]);
+	expect(result.json).not.toMatch(
+		/secret|hidden|new code|new name|temporary|private/
+	);
+	expect(result.edits).toEqual([
+		[2, 0, 0, 2],
+		[3, 2, 1, 0],
+		[4, 1, 1, 2],
+	]);
 });
 
 test("display masking covers snapshots, inserted elements and attribute changes", async ({
@@ -4284,6 +4514,142 @@ test("moving out of a shadow root preserves later edits and works on stop", asyn
 		["", "Done"],
 		["", "Done"],
 	]);
+});
+
+test("a frame and its parent can exchange text and controls before observers run", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const app = window.replayApp;
+		const results = [];
+		for (const immediate of [true, false]) {
+			document.body.innerHTML =
+				'<aside data-replay-label="cart">Pending</aside><iframe></iframe>';
+			const parent = document.querySelector("aside");
+			const child = document.querySelector("iframe")?.contentDocument;
+			if (!child || !parent?.firstChild) {
+				throw new Error("Missing cart");
+			}
+			child.body.innerHTML =
+				'<button data-replay-label="checkout">Pay</button><p>Waiting</p>';
+			const button = child.querySelector("button");
+			const status = child.querySelector("p");
+			if (!button || !status?.firstChild) {
+				throw new Error("Missing checkout");
+			}
+			const events: ReplayEvent[] = [];
+			const recorder = app.record({
+				recordIframes: true,
+				maskText: false,
+				emit: (event) => events.push(event),
+			});
+			const text = parent.firstChild;
+			const discarded = status.firstChild;
+			status.textContent = "Order ";
+			document.adoptNode(discarded).nodeValue = "Order ";
+			status.append(text);
+			parent.append(button);
+			if (!immediate) {
+				await Promise.resolve();
+			}
+			button.textContent = "Continue";
+			text.nodeValue = "Confirmed";
+			button.click();
+			recorder.stop();
+			const root = document.body.appendChild(document.createElement("main"));
+			const player = app.createPlayer({
+				root,
+				events: app.decodeReplay(app.encodeReplay(events)),
+			});
+			player.seek(player.duration);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			const click = [
+				...app.extractTimeline(events, { includeContext: true }),
+			].find((event) => event.kind === "click");
+			results.push([
+				doc?.querySelector("aside")?.textContent,
+				doc?.querySelector("iframe")?.contentDocument?.body.textContent,
+				click?.target?.context,
+				click?.target?.label,
+			]);
+			player.destroy();
+		}
+		return results;
+	});
+	expect(result).toEqual([
+		["Continue", "Order Confirmed", "cart", "checkout"],
+		["Continue", "Order Confirmed", "cart", "checkout"],
+	]);
+});
+
+test("a shadow control in an adopted host follows the frame when its parent scrolls", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML =
+			'<iframe style="position:absolute;top:150px;border:0"></iframe><footer style="height:2400px"></footer>';
+		const child = document.querySelector("iframe")?.contentDocument;
+		if (!child) {
+			throw new Error("Missing frame");
+		}
+		const host = child.body.appendChild(document.createElement("article"));
+		const app = window.replayApp;
+		const events: ReplayEvent[] = [];
+		const recorder = app.record({
+			recordIframes: true,
+			emit: (e) => events.push({ ...e, timestamp: 0 }),
+		});
+		const root = host.attachShadow({ mode: "open" });
+		root.innerHTML = '<button data-replay-label="pay">Pay</button>';
+		await Promise.resolve();
+		root.querySelector("button")?.dispatchEvent(
+			new MouseEvent("click", {
+				bubbles: true,
+				composed: true,
+				clientX: 20,
+				clientY: 20,
+			})
+		);
+		recorder.stop();
+		const snapshot = events.find((e) => e.type === 2);
+		if (!snapshot) {
+			throw new Error("Missing snapshot");
+		}
+		const id = snapshot.data.node.id;
+		events.push(
+			{ type: 3, timestamp: 100, data: { source: 3, id, x: 0, y: 50 } },
+			{ type: 3, timestamp: 700, data: { source: 3, id, x: 0, y: 100 } }
+		);
+		const stage = document.body.appendChild(document.createElement("main"));
+		const player = app.createPlayer({ root: stage, events });
+		const frame = stage.querySelector("iframe");
+		const cursor = frame?.nextElementSibling;
+		if (!frame || !cursor) {
+			throw new Error("Missing player");
+		}
+		const positions = [700, 100, 700].map((at) => {
+			player.seek(at);
+			const rect = cursor.getBoundingClientRect();
+			return rect.top + rect.height / 2 - frame.getBoundingClientRect().top;
+		});
+		const button = frame.contentDocument
+			?.querySelector("iframe")
+			?.contentDocument?.querySelector("article")
+			?.shadowRoot?.querySelector("button");
+		const label = button?.getAttribute("data-replay-label");
+		const click = [...app.extractTimeline(events)].find(
+			(e) => e.kind === "click"
+		);
+		player.destroy();
+		return { label, target: click?.target?.label, positions };
+	});
+	expect(result).toEqual({
+		label: "pay",
+		target: "pay",
+		positions: [70, 120, 70],
+	});
 });
 
 test("modal state and an existing selection survive an independent snapshot", async ({

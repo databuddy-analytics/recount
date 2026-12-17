@@ -52,6 +52,7 @@ import {
 import type { DocumentStyles, styleObserver } from "./styles";
 
 type Root = Document | ShadowRoot;
+type NodeIds = WeakMap<Node, number>;
 
 interface WatchedRoot {
 	controller: AbortController;
@@ -353,8 +354,16 @@ function observeDocument(
 	};
 	let lastId = 0;
 	const nextId = () => ++lastId;
-	const ids = new WeakMap<Node, number>();
-	function assignId(node: Node) {
+	const documents = new WeakMap<Node, NodeIds>();
+	function captureDocument(doc: Document) {
+		const ids: NodeIds = new WeakMap();
+		documents.set(doc, ids);
+		return serializeNode(doc, textPolicy(doc), ids);
+	}
+	function idsFor(node: Node) {
+		return documents.get(nodeProperty(node, "ownerDocument") ?? node);
+	}
+	function assignId(node: Node, ids: NodeIds) {
 		const id = nextId();
 		ids.set(node, id);
 		return id;
@@ -375,17 +384,17 @@ function observeDocument(
 		if (protectedBy(node, blocked)) {
 			return;
 		}
-		const owner = nodeProperty(node, "ownerDocument") ?? node;
-		if (owner !== document && !ids.has(owner)) {
-			return;
-		}
-		return ids.get(node) ?? -1;
+		const ids = idsFor(node);
+		return ids && (ids.get(node) ?? -1);
 	};
 	function flushScrolls() {
 		layout?.disconnect();
 		initialScrolls.clear();
 		pendingScrolls.forEach((node, id) => {
-			if (!nodeProperty(node, "isConnected") || ids.get(node) !== id) {
+			if (
+				!nodeProperty(node, "isConnected") ||
+				idsFor(node)?.get(node) !== id
+			) {
 				return;
 			}
 			const { x, y } = scrollPosition(node);
@@ -409,7 +418,7 @@ function observeDocument(
 					prune();
 				},
 				flushAttachments,
-				capture: (doc) => serializeNode(doc, textPolicy(doc)),
+				capture: captureDocument,
 				isPrivate: (frame) => protectedBy(frame, PRIVATE),
 				messages: config.frameMessages,
 			})
@@ -477,6 +486,7 @@ function observeDocument(
 	function serializeNode(
 		node: Node,
 		policy: Policy,
+		ids: NodeIds,
 		inserted = false
 	): SerializedNode | undefined {
 		const type = node.nodeType;
@@ -485,7 +495,7 @@ function observeDocument(
 			const text: SerializedNode = {
 				type: NODE_TEXT,
 				textContent: serializeText(node, policy, parent),
-				id: assignId(node),
+				id: assignId(node, ids),
 			};
 			if (parent === "style") {
 				text.isStyle = true;
@@ -498,14 +508,14 @@ function observeDocument(
 				name: node.nodeName,
 				publicId: "",
 				systemId: "",
-				id: assignId(node),
+				id: assignId(node, ids),
 			};
 		}
 		if (type === 9 && "compatMode" in node && "doctype" in node) {
-			const id = assignId(node);
+			const id = assignId(node, ids);
 			const result: SerializedNode = {
 				type: NODE_DOCUMENT,
-				childNodes: serializeChildren(node.firstChild, policy),
+				childNodes: serializeChildren(node.firstChild, policy, ids),
 				id,
 			};
 			if (node.compatMode === "BackCompat" && node.doctype) {
@@ -528,7 +538,7 @@ function observeDocument(
 		) {
 			return;
 		}
-		const id = assignId(node);
+		const id = assignId(node, ids);
 		const hasAttributes = elementMethods.hasAttributes.call(node);
 		const attrs: Attributes = hasAttributes ? Object.create(null) : {};
 		const result: SerializedNode = {
@@ -664,7 +674,7 @@ function observeDocument(
 				childPolicy = "visible";
 			}
 		}
-		serializeChildren(first, childPolicy, result.childNodes, inserted);
+		serializeChildren(first, childPolicy, ids, result.childNodes, inserted);
 		if (root) {
 			result.isShadowHost = true;
 			if (roots.has(root)) {
@@ -674,6 +684,7 @@ function observeDocument(
 			serializeChildren(
 				root.firstChild,
 				childPolicy,
+				ids,
 				result.childNodes,
 				inserted,
 				true
@@ -685,13 +696,14 @@ function observeDocument(
 	function serializeChildren(
 		first: ChildNode | null,
 		policy: Policy,
+		ids: NodeIds,
 		output: SerializedNode[] = [],
 		inserted = false,
 		isShadow = false
 	) {
 		let child = first;
 		while (child) {
-			const snap = serializeNode(child, policy, inserted);
+			const snap = serializeNode(child, policy, ids, inserted);
 			if (snap) {
 				if (isShadow) {
 					snap.isShadow = true;
@@ -713,7 +725,8 @@ function observeDocument(
 		}
 	}
 	function recordMutations(records: MutationRecord[], doc: Document) {
-		if (signal.aborted || !active()) {
+		const ids = documents.get(doc);
+		if (!ids || signal.aborted || !active()) {
 			return;
 		}
 		if (roots.size > 1 && records.some((record) => record.addedNodes.length)) {
@@ -730,7 +743,7 @@ function observeDocument(
 			texts: [],
 			attributes: [],
 		};
-		const adds = new Set<Node>();
+		const adds = new Map<Node, MutationRecord>();
 		const removals: MutationRecord[] = [];
 		const texts = new Map<Node, string | null>();
 		const changed = new Map<Element, Record<string, string | null>>();
@@ -738,6 +751,9 @@ function observeDocument(
 		let relabeled: Set<Node> | undefined;
 		records.forEach((record) => {
 			const { target, attributeName: name } = record;
+			if (frames && idsFor(target) !== ids) {
+				return;
+			}
 			if (name && isElement(target)) {
 				if (
 					ignoredAttribute(name) ||
@@ -774,7 +790,7 @@ function observeDocument(
 					removals.push(record);
 				}
 				for (const added of record.addedNodes) {
-					adds.add(added);
+					adds.set(added, record);
 				}
 			}
 		});
@@ -860,14 +876,37 @@ function observeDocument(
 				interactions?.inputs?.commitMoved(affected);
 			});
 		}
-		for (const { target, removedNodes } of removals) {
+		for (const record of removals) {
+			const { target, removedNodes, addedNodes } = record;
 			const parentId = ids.get(target);
 			if (!parentId) {
 				continue;
 			}
+			const replacement =
+				removedNodes.length === 1 && addedNodes.length === 1
+					? addedNodes[0]
+					: undefined;
 			for (const removed of removedNodes) {
 				const id = ids.get(removed);
 				if (!id) {
+					continue;
+				}
+				ids.delete(removed);
+				if (
+					removed.nodeType === 3 &&
+					replacement?.nodeType === 3 &&
+					adds.get(replacement) === record &&
+					!removed.parentNode &&
+					removed.ownerDocument === doc &&
+					!adds.has(removed) &&
+					!ids.has(replacement) &&
+					replacement.parentNode === target &&
+					replacement.parentElement?.localName !== "style"
+				) {
+					adds.delete(replacement);
+					ids.set(replacement, id);
+					texts.set(replacement, texts.get(removed) ?? removed.nodeValue);
+					texts.delete(removed);
 					continue;
 				}
 				data.removes.push({
@@ -875,16 +914,20 @@ function observeDocument(
 					parentId,
 					...(isShadowRoot(target) ? { isShadow: true } : {}),
 				});
-				ids.delete(removed);
 			}
 		}
 		if (data.removes.length) {
 			prune();
 		}
 		const inserted = new Set<Node>();
-		function recordInsertion(node: Node) {
+		const recordInsertion = (node: Node) => {
 			const parent = nodeProperty(node, "parentNode");
-			if (!parent || inserted.has(node) || inChangedSubtree(parent)) {
+			if (
+				!parent ||
+				inserted.has(node) ||
+				inChangedSubtree(parent) ||
+				(frames && idsFor(node) !== ids)
+			) {
 				return;
 			}
 			const parentId = idFor(parent);
@@ -906,7 +949,7 @@ function observeDocument(
 			let next = anchor ? (ids.get(anchor) ?? null) : null;
 			for (const item of run.reverse()) {
 				inserted.add(item);
-				const snapshot = serializeNode(item, policy, true);
+				const snapshot = serializeNode(item, policy, ids, true);
 				if (!snapshot) {
 					continue;
 				}
@@ -916,8 +959,8 @@ function observeDocument(
 				data.adds.push({ parentId, nextId: next, node: snapshot });
 				next = snapshot.id;
 			}
-		}
-		for (const item of adds) {
+		};
+		for (const item of adds.keys()) {
 			recordInsertion(item);
 		}
 		texts.forEach((old, node) => {
@@ -979,7 +1022,8 @@ function observeDocument(
 		}
 	}
 	function watch(root: Root) {
-		if (roots.has(root) || signal.aborted) {
+		const ids = idsFor(root);
+		if (!ids || roots.has(root) || signal.aborted) {
 			return;
 		}
 		const doc = isShadowRoot(root) ? root.ownerDocument : root;
@@ -1083,16 +1127,14 @@ function observeDocument(
 				win.Element.prototype,
 				"attachShadow",
 				(host, result) => {
-					if (
-						host instanceof win.Element &&
-						result instanceof win.ShadowRoot &&
-						result.mode === "open"
-					) {
-						const id = idFor(host);
-						if (id && id > 0) {
-							ids.set(result, id);
-							watch(result);
-						}
+					const root = isElement(host) && host.shadowRoot;
+					if (!root || root !== result) {
+						return;
+					}
+					const id = idFor(root.host);
+					if (id && id > 0) {
+						idsFor(root)?.set(root, id);
+						watch(root);
 					}
 				},
 				local
@@ -1111,7 +1153,7 @@ function observeDocument(
 		}
 		roots.clear();
 	});
-	const node = serializeNode(document, textPolicy(document));
+	const node = captureDocument(document);
 	if (!node || signal.aborted) {
 		return;
 	}

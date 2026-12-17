@@ -402,6 +402,18 @@ function batchMotion(
 	);
 }
 
+function hasCoordinates(
+	event: Event
+): event is Event & Pick<MouseEvent, "clientX" | "clientY"> {
+	return (
+		!("pointerId" in event && event.pointerId === -1) &&
+		"clientX" in event &&
+		"clientY" in event &&
+		Number.isFinite(event.clientX) &&
+		Number.isFinite(event.clientY)
+	);
+}
+
 function observePointer(
 	{ view, options, idFor, send, motion, controlFor }: Capture,
 	recordMovement: boolean
@@ -442,11 +454,7 @@ function observePointer(
 				) {
 					return;
 				}
-				const point =
-					event instanceof view.MouseEvent &&
-					!("pointerId" in event && event.pointerId === -1)
-						? event
-						: undefined;
+				const point = hasCoordinates(event) ? event : undefined;
 				const pointer =
 					point && "pointerType" in point ? point.pointerType : undefined;
 				let type: MouseInteractions = action;
