@@ -10,27 +10,27 @@ npm install @databuddy/replay
 
 | Import from `@databuddy/replay` | What you get | Minified JS | Gzip |
 | --- | --- | ---: | ---: |
-| `/headless` → `recordHeadless` | Live actions, form validation and errors | 12,425 B | 5,152 B |
-| `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 9,660 B | 4,044 B |
+| `/headless` → `recordHeadless` | Live actions, form validation and errors | 12,707 B | 5,319 B |
+| `/headless` → `extractTimeline` | Labeled actions and page changes from a recording | 9,942 B | 4,199 B |
 | `/events` → `replayActions` | Action times and node IDs from a recording | 1,103 B | 626 B |
-| `/record` → `record` | Snapshots, DOM changes and interactions | 32,414 B | 12,962 B |
-| `/dom` → `recordDOM` | Snapshots and DOM changes only | 19,408 B | 8,128 B |
-| `/player` → `createPlayer` | Sandboxed playback and seeking | 20,922 B | 8,636 B |
+| `/record` → `record` | Snapshots, DOM changes and interactions | 33,805 B | 13,569 B |
+| `/dom` → `recordDOM` | Snapshots and DOM changes only | 20,600 B | 8,649 B |
+| `/player` → `createPlayer` | Sandboxed playback and seeking | 21,388 B | 8,806 B |
 
 ## Benchmarks
 
-On a page with 1,000 products, Recount 1.1.0 started **3.22× faster** than rrweb 2.4.0 and used **67.3% less JavaScript heap per snapshot**. The 1.1.1 recorder is **56.3% smaller** before compression. Recount 1.1.0 completed eight seeks across edits on the same recording **11.00× faster**. Recount covers a [narrower set of playback features](#playback-limits).
+On a page with 1,000 products, Recount 1.1.0 started **3.22× faster** than rrweb 2.4.0 and used **67.3% less JavaScript heap per snapshot**. The 1.1.2 recorder is **54.5% smaller** before compression. Recount 1.1.0 completed eight seeks across edits on the same recording **11.00× faster**. Recount covers a [narrower set of playback features](#playback-limits).
 
 ### Browser JavaScript
 
 ```text
                                      Minified        Gzip
-Recorder · 56.3% fewer bytes · 2.29×
-Recount  ██▊                         32,414 B    12,962 B
+Recorder · 54.5% fewer bytes · 2.20×
+Recount  ██▉                         33,805 B    13,569 B
 rrweb    ██████▍                     74,227 B    22,836 B
 
-Player · 92.5% fewer bytes · 13.39×
-Recount  █▊                          20,922 B     8,636 B
+Player · 92.4% fewer bytes · 13.10×
+Recount  █▊                          21,388 B     8,806 B
 rrweb    ████████████████████████   280,141 B    86,897 B
 ```
 
@@ -151,7 +151,7 @@ Recount packs viewport and document headers, omits zero scroll offsets and empty
 
 ### Reproduce the numbers
 
-Bundle sizes use 1.1.1. Timing, heap and recording measurements use [1.1.0](https://github.com/databuddy-analytics/recount/tree/v1.1.0). Run the benchmark with Bun and Playwright Chromium installed. The [checkout stress test](https://github.com/databuddy-analytics/recount/pull/10) has its own procedure.
+Bundle sizes use 1.1.2. Timing, heap and recording measurements use [1.1.0](https://github.com/databuddy-analytics/recount/tree/v1.1.0). Run the benchmark with Bun and Playwright Chromium installed. The [checkout stress test](https://github.com/databuddy-analytics/recount/pull/10) has its own procedure.
 
 ```sh
 bun install --frozen-lockfile
@@ -348,8 +348,8 @@ Both recorders support `active` for consent checks. Call `stop()` to drain pendi
 | Page text | Masked by default in visual recordings. Use `data-replay-unmask` or `maskText: false` for public text. The `rr-mask` class keeps text and numeric display values private even within public sections. |
 | Display values | Progress bars, meters and numbered list items retain their numeric values outside private regions. `maskDisplayValues: true` masks these values and strips fragments from SVG `href` changes. Local SVG references in snapshots are preserved. |
 | Fields | Visual recordings mask typed values. Length and checked state can remain visible. Number inputs display the mask as a placeholder during playback. Dropdown choices are omitted. Use `recordInputs: false` to omit field state. |
-| URLs | Credentials, query strings and fragments are stripped. Use `maskPath` for identifiers in paths. |
-| Labels and metadata | Labels are copied verbatim. CSS, classes, IDs and custom attributes can contain private data. Inspect a test recording before collecting sessions. |
+| URLs | Credentials, query strings and fragments are stripped. `/_next/image` and `/_vercel/image` addresses become the source image's address. Google Fonts links keep `family` and `display`. Use `maskPath` for identifiers in paths. |
+| Labels and metadata | Labels are copied verbatim. Titles, `aria-label`, `aria-valuenow`, `download` and most `data-*` values are masked. Framework attributes such as `wire:snapshot` and `x-data`, and custom element attributes other than common styling ones, keep only their names. CSS, classes, IDs and other attributes can contain private data. Inspect a test recording before collecting sessions. |
 
 ### Save and load
 
@@ -377,13 +377,13 @@ const player = createPlayer({ root, events });
 player.play();
 ```
 
-The player starts paused. Use `play(ms)`, `pause()`, `seek(ms)`, `currentTime`, `duration`, `append(events)`, `setSpeed(rate)` and `setSkipInactive(skip)`. Options include `autoPlay`, `skipInactive`, `speed`, `onFinish`, `onResize`, `onSkip`, `onError` and `contentSecurityPolicy`. The replayed page loads no remote files by default; pass a policy such as `img-src data: https://example.com` to show images from the recorded site. `onSkip(true)` fires when playback starts fast-forwarding through more than ten seconds without interaction, and `onSkip(false)` when it stops. Call `destroy()` on unmount. Scrolls glide in over up to 300 ms and reach the recorded offset at the recorded time, so a seek still lands on the exact position.
+The player starts paused. Use `play(ms)`, `pause()`, `seek(ms)`, `currentTime`, `duration`, `append(events)`, `setSpeed(rate)` and `setSkipInactive(skip)`. Options include `autoPlay`, `skipInactive`, `speed`, `onFinish`, `onResize`, `onSkip`, `onError` and `contentSecurityPolicy`. The replayed page loads no remote files by default; pass a policy such as `img-src data: https://example.com` to show images from the recorded site. Allow a host in `style-src` to load linked stylesheets the recorder could not read. `onSkip(true)` fires when playback starts fast-forwarding through more than ten seconds without interaction, and `onSkip(false)` when it stops. Call `destroy()` on unmount. Scrolls glide in over up to 300 ms and reach the recorded offset at the recorded time, so a seek still lands on the exact position.
 
 To inspect an action, call `player.seek(action.offsetMs)` then `player.getNode(action.nodeId)`. Resolve again after seeking. Missing nodes return `undefined`. A seek includes all events at that time. To stop before a later removal at the same timestamp, pass `events.slice(0, action.index + 1)` to the player.
 
 ### Playback limits
 
-- The scriptless iframe blocks remote resources. External images, fonts and styles may be missing. It supports open shadow trees, dialogs and hover styles. Autocomplete is disabled. Treat recorded content as untrusted.
+- The scriptless iframe blocks remote resources. External images, fonts and styles may be missing. It supports open shadow trees, dialogs, popovers and hover styles. Autocomplete is disabled. Treat recorded content as untrusted.
 - Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking does not reconstruct an animation's exact progress.
 - Capture skips pixels. The player restores embedded PNG, JPEG and WebP canvas images. Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
 - Media controls and elapsed time replay offline and muted. Loop boundaries can drift without a known duration.

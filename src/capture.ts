@@ -119,10 +119,15 @@ function boundaryChanged(
 	}
 }
 
+function matchesState(node: Element, state: string) {
+	return (
+		CSS.supports(`selector(${state})`) &&
+		Element.prototype.matches.call(node, state)
+	);
+}
+
 function dialogMode(node: Element) {
-	return CSS.supports("selector(:modal)") && node.matches(":modal")
-		? "modal"
-		: "non-modal";
+	return matchesState(node, ":modal") ? "modal" : "non-modal";
 }
 
 function styleChange(
@@ -191,7 +196,7 @@ export function rules(
 ): string[] | undefined {
 	try {
 		const base = sheet.href ?? sheet.ownerNode?.baseURI;
-		return Array.from(sheet.cssRules, (item) =>
+		return [...sheet.cssRules].map((item) =>
 			isImportRule(item)
 				? importedRules(item, maskPath, base)
 				: cleanStyleUrls(item.cssText, maskPath, base)
@@ -598,6 +603,8 @@ function observeDocument(
 			}
 			if (tagName === "dialog" && attrs.open != null) {
 				attrs.rr_open_mode = dialogMode(node);
+			} else if (attrs.popover != null && matchesState(node, ":popover-open")) {
+				attrs.rr_open_mode = "popover";
 			}
 		}
 		switch (tagName) {
@@ -854,6 +861,7 @@ function observeDocument(
 				return;
 			}
 			const added = inChangedSubtree(target);
+			const tag = localName(target);
 			let patch: AttributeMutation["attributes"] | undefined;
 			for (const key of Object.keys(attributes)) {
 				const value = elementMethods.getAttribute.call(target, key);
@@ -865,7 +873,7 @@ function observeDocument(
 					needsSnapshot = true;
 					return;
 				}
-				if (added || unchangedAttribute(key, old, value)) {
+				if (added || unchangedAttribute(key, old, value, tag)) {
 					Reflect.deleteProperty(attributes, key);
 					continue;
 				}
@@ -885,7 +893,10 @@ function observeDocument(
 				if (key === "data-replay-label") {
 					(relabeled ??= new Set()).add(target);
 				}
-				if (!config.maskDisplayValues && (key === "href" || key === "value")) {
+				if (
+					tag.includes("-") ||
+					(!config.maskDisplayValues && (key === "href" || key === "value"))
+				) {
 					(attributeTargets ??= new Map()).set(id, target);
 				}
 				if (key === "style" && value !== null && old !== null) {
@@ -1105,6 +1116,33 @@ function observeDocument(
 			characterDataOldValue: true,
 		});
 		onAbort(local, () => observer.disconnect());
+		root.addEventListener(
+			"toggle",
+			({ target }) => {
+				if (
+					!isElement(target) ||
+					!elementMethods.hasAttribute.call(target, "popover")
+				) {
+					return;
+				}
+				const id = idFor(target);
+				if (id && id > 0) {
+					const open = matchesState(target, ":popover-open");
+					emit(
+						incrementalEvent({
+							source: SOURCE_MUTATION,
+							adds: [],
+							removes: [],
+							texts: [],
+							attributes: [
+								{ id, attributes: { rr_open_mode: open ? "popover" : null } },
+							],
+						})
+					);
+				}
+			},
+			{ capture: true, signal: local }
+		);
 		const watched: WatchedRoot = { controller, observer };
 		const win = doc.defaultView;
 		roots.set(root, watched);

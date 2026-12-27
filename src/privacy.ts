@@ -13,6 +13,7 @@ import type {
 	SerializedNode,
 	StyleChange,
 } from "./events";
+import { localName } from "./observers";
 
 export type MaskPath = (pathname: string) => string;
 
@@ -29,8 +30,10 @@ const TEXT_ATTRIBUTES = new Set([
 	"aria-label",
 	"aria-placeholder",
 	"aria-roledescription",
+	"aria-valuenow",
 	"aria-valuetext",
 	"content",
+	"download",
 	"label",
 	"placeholder",
 	"summary",
@@ -61,6 +64,37 @@ const STYLING_DATA_ATTRIBUTES = new Set([
 	"theme",
 	"variant",
 ]);
+const COMPONENT_ATTRIBUTES = new Set([
+	"appearance",
+	"class",
+	"color",
+	"dir",
+	"direction",
+	"height",
+	"hidden",
+	"href",
+	"id",
+	"kind",
+	"lang",
+	"layout",
+	"loading",
+	"mode",
+	"part",
+	"placement",
+	"popover",
+	"position",
+	"rel",
+	"role",
+	"shape",
+	"src",
+	"style",
+	"tabindex",
+	"type",
+	"value",
+	"width",
+]);
+const STANDARD_PREFIX = /^(?:aria-|data-|rr_)/;
+const FRAMEWORK_ATTRIBUTE = /^(?:@|(?:hx|ng|v|x)-|(?!xml|xlink:)[^:]*:)/;
 const URL_ATTRIBUTES = new Set([
 	"action",
 	"background",
@@ -91,6 +125,7 @@ const STYLE_ATTRIBUTES = new Set([
 	"style",
 ]);
 const LOCAL_RESOURCE = /^#[a-zA-Z_:][\w.:-]*$/;
+const IMAGE_OPTIMIZER = /\/_(?:next|vercel)\/image$/;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
 const CSS_RESOURCE = /(?:url|image-set)\(|\\[a-z\d-]/i;
@@ -131,17 +166,36 @@ function masksText(key: string): boolean {
 	);
 }
 
+function holdsAppState(key: string, value: string, tag?: string): boolean {
+	return (
+		value !== "true" &&
+		value !== "false" &&
+		!masksText(key) &&
+		(FRAMEWORK_ATTRIBUTE.test(key) ||
+			(!!tag?.includes("-") &&
+				!COMPONENT_ATTRIBUTES.has(key) &&
+				!STYLING_DATA_ATTRIBUTES.has(key) &&
+				!STANDARD_PREFIX.test(key)))
+	);
+}
+
 export function unchangedAttribute(
 	key: string,
 	old: string | null | undefined,
-	value: string | null
+	value: string | null,
+	tag: string
 ) {
 	if (old === value) {
 		return key !== "open";
 	}
+	if (value === null || old == null) {
+		return false;
+	}
+	if (holdsAppState(key, old, tag) && holdsAppState(key, value, tag)) {
+		return true;
+	}
 	return (
-		value !== null &&
-		old?.length === value.length &&
+		old.length === value.length &&
 		masksText(key) &&
 		maskText(old) === maskText(value)
 	);
@@ -163,6 +217,16 @@ export function cleanReplayUrl(
 			(relative && url.origin !== "https://relative.invalid")
 		) {
 			return "";
+		}
+		const image = IMAGE_OPTIMIZER.test(url.pathname)
+			? url.searchParams.get("url")
+			: null;
+		if (image) {
+			return cleanReplayUrl(image, maskPath, relative ? undefined : url.href);
+		}
+		if (url.hostname === "fonts.googleapis.com") {
+			const fonts = url.search.match(/[?&](?:family|display)=[^&]*/g) ?? [];
+			return url.origin + url.pathname + fonts.join("").replace(/^&/, "?");
 		}
 		const path = maskPath ? maskPath(url.pathname) : url.pathname;
 		return (relative ? "" : url.origin) + path;
@@ -281,6 +345,8 @@ function cleanAttributes(
 				}
 			} else if (masksText(key)) {
 				input[name] = maskText(value);
+			} else if (holdsAppState(key, value, tag)) {
+				input[name] = "";
 			} else if (URL_ATTRIBUTES.has(key)) {
 				if (
 					((svg && key === "href") ||
@@ -334,7 +400,7 @@ export function cleanRecorderEvent(
 						change.attributes,
 						options,
 						target?.namespaceURI === "http://www.w3.org/2000/svg",
-						target?.localName
+						target && localName(target)
 					);
 				});
 			} else if (

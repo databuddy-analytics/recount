@@ -1,6 +1,6 @@
 {
   "name": "@databuddy/replay",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Recount records browser sessions for visual playback or headless analysis with no runtime dependencies.",
   "keywords": [
     "session-replay",

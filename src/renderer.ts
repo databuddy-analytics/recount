@@ -95,6 +95,7 @@ export function createReplayRenderer(
 		at: number;
 		time: number;
 	}
+	const popovers = new Map<Element, boolean>();
 	const playing = new Map<number, PlayingMedia>();
 	let timestamp = 0;
 	let ripple: Animation | undefined;
@@ -382,7 +383,11 @@ export function createReplayRenderer(
 				}
 			}
 		} else {
-			elementMethods.setAttribute.call(el, name, String(value));
+			elementMethods.setAttribute.call(
+				el,
+				name,
+				key === "popover" ? "manual" : String(value)
+			);
 		}
 	}
 
@@ -459,6 +464,21 @@ export function createReplayRenderer(
 				el.show();
 			}
 		}
+	}
+
+	function togglePopovers() {
+		for (const [el, open] of popovers) {
+			const win = el.ownerDocument.defaultView;
+			if (
+				win &&
+				el instanceof win.HTMLElement &&
+				el.isConnected &&
+				el.popover
+			) {
+				el.togglePopover(open);
+			}
+		}
+		popovers.clear();
 	}
 
 	const inert = new Set([
@@ -555,6 +575,18 @@ export function createReplayRenderer(
 					attributes;
 				if (el.localName === "style") {
 					changedStyles.add(el);
+				}
+				if (
+					tag === "link" &&
+					attributes.rel === "stylesheet" &&
+					attributes._cssText === undefined &&
+					typeof attributes.href === "string" &&
+					attributes.href.startsWith("https:")
+				) {
+					el.textContent = `@import url(${JSON.stringify(attributes.href)})`;
+				}
+				if (attributes.rr_open_mode === "popover") {
+					popovers.set(el, true);
 				}
 				if (rr_scrollLeft || rr_scrollTop) {
 					queueScroll(el, {
@@ -795,8 +827,12 @@ export function createReplayRenderer(
 					const el = getElement(id);
 					if (el) {
 						setAttributes(el, attributes);
+						const mode = attributes.rr_open_mode;
+						if (mode === "popover" || mode === null) {
+							popovers.set(el, mode !== null);
+						}
 						if (el.localName === "dialog") {
-							restoreDialog(el, attributes.rr_open_mode);
+							restoreDialog(el, mode);
 						}
 					}
 				}
@@ -990,6 +1026,7 @@ export function createReplayRenderer(
 	function clearPageState() {
 		nodes.clear();
 		playing.clear();
+		popovers.clear();
 		sheets.clear();
 		playbackSheets.clear();
 		scrolls.clear();
@@ -1018,6 +1055,7 @@ export function createReplayRenderer(
 			} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 				applyChange(event.data);
 			}
+			togglePopovers();
 		} catch (error) {
 			onError?.(error);
 		} finally {

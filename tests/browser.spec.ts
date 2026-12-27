@@ -2594,6 +2594,230 @@ test("CSSOM edits keep rule order, masking and the final state across files and 
 	expect(requests).toEqual([]);
 });
 
+test("typed dates and component state stay private while loading markers keep their styles", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			`<style>[wire\\:loading]{display:none} user-card[variant=wide]{display:block;width:90px}</style>
+			<div id="year" role="spinbutton" contenteditable tabindex="0" aria-valuenow="0"></div>
+			<form id="form" wire:snapshot='{"email":"loaded@example.test"}'><i wire:loading>Saving</i></form>
+			<user-card variant="slim" class="old" email="loaded@example.test"></user-card>`
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			maskDisplayValues: true,
+			emit: (event) => events.push(event),
+		});
+		const year = document.querySelector("#year");
+		const form = document.querySelector("#form");
+		const card = document.querySelector("user-card");
+		year?.setAttribute("aria-valuenow", "1985");
+		form?.setAttribute("wire:snapshot", '{"email":"typed@example.test"}');
+		card?.setAttribute("email", "typed@example.test");
+		await Promise.resolve();
+		const beforeStyle = events.length;
+		card?.setAttribute("email", "again-and-longer@example.test");
+		await Promise.resolve();
+		const repeated = events.length - beforeStyle;
+		card?.setAttribute("variant", "wide");
+		card?.setAttribute("class", "new");
+		recorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		player.seek(player.duration);
+		const replay = root.querySelector("iframe")?.contentDocument;
+		const replayed = replay?.querySelector("user-card");
+		const loading = replay?.querySelector("i");
+		return {
+			data: JSON.stringify(events),
+			repeated,
+			card: replayed && [
+				replayed.className,
+				replay?.defaultView?.getComputedStyle(replayed).width,
+			],
+			loading:
+				loading && replay?.defaultView?.getComputedStyle(loading).display,
+		};
+	});
+	expect(result.data).not.toMatch(/1985|example\.test"?\}|typed@|again-/);
+	expect(result.data).not.toContain("loaded@");
+	expect(result.data).toContain('"aria-valuenow":"****"');
+	expect(result.repeated).toBe(0);
+	expect(result.card).toEqual(["new", "90px"]);
+	expect(result.loading).toBe("none");
+});
+
+test("popovers replay open and closed, in snapshots, edits, shadow roots and rewinds", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const states = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			`<div id="menu" popover>Menu</div><div id="child" popover>Child</div>
+			<dialog id="dialog"><div id="hint" popover="manual">Hint</div></dialog><article></article>`
+		);
+		const shadow = document
+			.querySelector("article")
+			?.attachShadow({ mode: "open" });
+		if (!shadow) {
+			throw new Error("Missing shadow root");
+		}
+		shadow.innerHTML = '<div id="inner" popover="manual">Inner</div>';
+		const find = (scope: ParentNode, id: string) => {
+			const node = scope.querySelector<HTMLElement>(`#${id}`);
+			if (!node) {
+				throw new Error(`Missing ${id}`);
+			}
+			return node;
+		};
+		const menu = find(document, "menu");
+		const inner = find(shadow, "inner");
+		const dialog = document.querySelector<HTMLDialogElement>("#dialog");
+		dialog?.showModal();
+		find(document, "hint").showPopover();
+		const events: ReplayEvent[] = [];
+		let step = 0;
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push({ ...event, timestamp: step * 100 }),
+		});
+		const settle = () => new Promise((done) => setTimeout(done, 50));
+		await settle();
+		step = 1;
+		menu.showPopover();
+		inner.showPopover();
+		await settle();
+		step = 2;
+		menu.hidePopover();
+		inner.hidePopover();
+		await settle();
+		step = 3;
+		const added = document.createElement("div");
+		added.id = "added";
+		added.popover = "manual";
+		document.body.append(added);
+		added.showPopover();
+		await settle();
+		recorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		const read = (at: number) => {
+			player.seek(at);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			const scope = doc?.querySelector("article")?.shadowRoot;
+			const open = [
+				...(doc?.querySelectorAll(":popover-open") ?? []),
+				...(scope?.querySelectorAll(":popover-open") ?? []),
+			];
+			return open.map((node) => node.id);
+		};
+		return [0, 100, 200, 300, 100].map(read);
+	});
+	expect(states).toEqual([
+		["hint"],
+		["menu", "hint", "inner"],
+		["hint"],
+		["hint", "added"],
+		["menu", "hint", "inner"],
+	]);
+});
+
+test("Google Fonts stylesheets load only when the embedder's policy allows them", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const requests: string[] = [];
+	await page.route("https://fonts.googleapis.com/**", (route) => {
+		requests.push(route.request().url());
+		return route.fulfill({
+			contentType: "text/css",
+			body: "p{letter-spacing:7px}",
+		});
+	});
+	const spacing = await page.evaluate(async () => {
+		const link = document.createElement("link");
+		link.rel = "stylesheet";
+		link.href =
+			"https://fonts.googleapis.com/css2?family=Inter:wght@400&display=swap&user=secret";
+		const loaded = new Promise((done) => link.addEventListener("load", done));
+		document.head.append(link);
+		await loaded;
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.recordDOM({ emit: (event) => events.push({ ...event, timestamp: 0 }) })
+			.stop();
+		const results = [];
+		for (const contentSecurityPolicy of [
+			"default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com",
+			undefined,
+		]) {
+			const root = document.createElement("div");
+			document.body.append(root);
+			const player = window.replayApp.createPlayer({
+				root,
+				events,
+				contentSecurityPolicy,
+			});
+			await new Promise((done) => setTimeout(done, 300));
+			const doc = root.querySelector("iframe")?.contentDocument;
+			const text = doc?.querySelector("p");
+			results.push(
+				text && doc?.defaultView?.getComputedStyle(text).letterSpacing
+			);
+			player.destroy();
+			root.remove();
+		}
+		return results;
+	});
+	expect(spacing).toEqual(["7px", "normal"]);
+	expect(requests.at(-1)).toBe(
+		"https://fonts.googleapis.com/css2?family=Inter:wght@400&display=swap"
+	);
+	expect(requests).toHaveLength(2);
+});
+
+test("assigning a rule's style properties replays, and reading them records nothing", async ({
+	page,
+}) => {
+	const requests = await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent = "p{color:red;padding:3px} @media all{p{margin:1px}}";
+		document.head.append(style);
+		const [rule, group] = style.sheet?.cssRules ?? [];
+		const nested = group instanceof CSSMediaRule && group.cssRules[0];
+		if (!(rule instanceof CSSStyleRule && nested instanceof CSSStyleRule)) {
+			throw new Error("Missing rules");
+		}
+		// Prototype.js replaces Array.from with one that ignores the mapper.
+		Reflect.set(Array, "from", (values: Iterable<unknown>) => [...values]);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		const opening = events.length;
+		const read = rule.style.color;
+		await Promise.resolve();
+		const afterRead = events.length;
+		rule.style.color = "rgb(9, 9, 9)";
+		await Promise.resolve();
+		const first = [...events];
+		nested.style.margin = "6px";
+		rule.style.padding = "8px";
+		recorder.stop();
+		return { read, quiet: afterRead === opening, batches: [first, events] };
+	});
+	expect(result.read).toBe("red");
+	expect(result.quiet).toBe(true);
+	const [first, final] = await replayStyles(page, ...result.batches);
+	expect(first?.slice(0, 3)).toEqual(["rgb(9, 9, 9)", "3px", "1px"]);
+	expect(final?.slice(0, 3)).toEqual(["rgb(9, 9, 9)", "8px", "6px"]);
+	expect(requests).toEqual([]);
+});
+
 test("split HTML and SVG styles keep their live rules through a new snapshot", async ({
 	page,
 }) => {

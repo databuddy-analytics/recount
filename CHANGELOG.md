@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.2
+
+- Mask `aria-valuenow`, where date and number fields built from editable elements repeat what someone types, and `download` file names.
+- Record the names but not the values of framework attributes such as `wire:snapshot`, `x-data`, `hx-vals` and `ng-reflect-model`, and of attributes on custom elements other than common styling and layout ones. Selectors such as `[x-cloak]` still match in playback.
+- Record native popovers opening and closing, and show them in playback.
+- Record edits made through `rule.style.color = "red"`. An edit made later through a saved `rule.style` reference still needs `setProperty`.
+- Keep the source image's address for `/_next/image` and `/_vercel/image`, and the `family` and `display` parameters of Google Fonts links. The player loads a linked stylesheet it has no text for when `contentSecurityPolicy` allows its host.
+- Keep stylesheets on pages where Prototype.js replaces `Array.from`.
+- Existing recordings and the file format are unchanged.
+
 ## 1.1.1
 
 - Extend URL redaction to SVG paint references and stylesheets assembled across text nodes. Local SVG references still work.

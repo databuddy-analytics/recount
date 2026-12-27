@@ -109,6 +109,7 @@ function observeStyles(
 		return undefined;
 	}
 	const pending = new Map<CSSStyleSheet, CSSRule | undefined>();
+	const readRules = new Map<CSSRule, string>();
 	const assignments = new Map<Root, CSSStyleSheet[] | undefined>();
 	let scheduled = false;
 	function beginEdit(sheet: CSSStyleSheet) {
@@ -152,6 +153,12 @@ function observeStyles(
 		if (signal.aborted) {
 			return;
 		}
+		for (const [rule, css] of readRules) {
+			if (rule.cssText !== css) {
+				queueSheetChange(rule.parentStyleSheet, rule);
+			}
+		}
+		readRules.clear();
 		const roots = [...assignments.keys()];
 		for (const root of roots) {
 			const list = assignments.get(root);
@@ -322,6 +329,18 @@ function observeStyles(
 				);
 			}
 		}
+		observeProperty(
+			win.CSSStyleRule.prototype,
+			"style",
+			"get",
+			(rule) => {
+				if (rule instanceof win.CSSStyleRule && !readRules.has(rule)) {
+					readRules.set(rule, rule.cssText);
+					schedule();
+				}
+			},
+			signal
+		);
 		for (const method of ["setProperty", "removeProperty"]) {
 			observeMethod(
 				win.CSSStyleDeclaration.prototype,

@@ -296,6 +296,98 @@ describe("cleanRecorderEvent", () => {
 		});
 	});
 
+	test("empties framework and custom element state, keeping what styles select on", () => {
+		const state = {
+			"@click": "email = 'jane@example.com'",
+			":class": "{ paid: 'jane@example.com' }",
+			"hx-vals": '{"email":"jane@example.com"}',
+			"ng-reflect-model": "jane@example.com",
+			"v-cloak": "",
+			"wire:loading": "",
+			"wire:snapshot": '{"email":"jane@example.com"}',
+			"x-data": "{ email: 'jane@example.com' }",
+		};
+		const native = element({
+			...state,
+			"aria-valuenow": "1985",
+			download: "jane.pdf",
+			type: "button",
+			"xml:lang": "en",
+			"xmlns:xlink": "http://www.w3.org/1999/xlink",
+		});
+		expect(cleanElement(native).attributes).toEqual({
+			...Object.fromEntries(Object.keys(state).map((name) => [name, ""])),
+			"aria-valuenow": "****",
+			download: "********",
+			type: "button",
+			"xml:lang": "en",
+			"xmlns:xlink": "http://www.w3.org/1999/xlink",
+		});
+		const component = {
+			...element({
+				"aria-expanded": "false",
+				class: "card",
+				data: '{"email":"jane@example.com"}',
+				email: "jane@example.com",
+				"is-open": "true",
+				props: '{"email":"jane@example.com"}',
+				title: "Jane Doe",
+				variant: "primary",
+			}),
+			tagName: "user-card",
+		};
+		expect(cleanElement(component).attributes).toEqual({
+			"aria-expanded": "false",
+			class: "card",
+			data: "",
+			email: "",
+			"is-open": "true",
+			props: "",
+			title: "**** ***",
+			variant: "primary",
+		});
+	});
+
+	test.each([
+		[
+			"/_next/image?url=%2Finvitations%2Fphoto.png%3Ftoken%3Dsecret&w=640&q=75",
+			"/invitations/*",
+		],
+		[
+			"https://shop.example/_next/image?url=%2Fhero.png&w=640&q=75",
+			"https://shop.example/hero.png",
+		],
+		[
+			"https://shop.example/_next/image?url=https%3A%2F%2Fcdn.example%2Fhero.png%3Fsig%3Dsecret&w=640",
+			"https://cdn.example/hero.png",
+		],
+		[
+			"https://shop.example/_next/image?url=data%3Aimage%2Fpng%2Csecret&w=640",
+			"",
+		],
+		[
+			"https://fonts.googleapis.com/css2?user=secret&family=Inter:wght@400;700&family=Open+Sans&display=swap&text=secret",
+			"https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=Open+Sans&display=swap",
+		],
+		[
+			"https://fonts.googleapis.com/css2?family=Inter&display=swap#secret",
+			"https://fonts.googleapis.com/css2?family=Inter&display=swap",
+		],
+		[
+			"https://fonts.googleapis.com.example/css2?family=secret",
+			"https://fonts.googleapis.com.example/css2",
+		],
+	])(
+		"keeps an address that loads without its private query: %s",
+		(src, expected) => {
+			expect(cleanElement(element({ src }), maskInvitation).attributes).toEqual(
+				{
+					src: expected,
+				}
+			);
+		}
+	);
+
 	test("cleans addresses inside inline styles, keeping inlined images", () => {
 		const icon = "url(data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)";
 		const node = element({
