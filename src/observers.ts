@@ -3,6 +3,7 @@ import type { IncrementalData, ReplayEvent } from "./events";
 
 export const BLOCK_CLASS = /(?:^|[\t\n\f\r ])rr-block(?:$|[\t\n\f\r ])/;
 export const MASK_CLASS = /(?:^|[\t\n\f\r ])rr-mask(?:$|[\t\n\f\r ])/;
+export const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
 export const BLOCKED = "[data-replay-block],.rr-block";
 
 export function onAbort(signal: AbortSignal | undefined, cleanup: () => void) {
@@ -107,7 +108,9 @@ export function isTag<K extends keyof HTMLElementTagNameMap>(
 	);
 }
 
-export function isField(node: object | null | undefined) {
+export type Field = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+export function isField(node: object | null | undefined): node is Field {
 	return (
 		isTag(node, "input") || isTag(node, "textarea") || isTag(node, "select")
 	);

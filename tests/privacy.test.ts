@@ -514,7 +514,7 @@ describe("cleanRecorderEvent", () => {
 			})
 		).toMatchObject({
 			data: {
-				text: "********************",
+				text: "********",
 				isChecked: true,
 				userTriggered: true,
 			},

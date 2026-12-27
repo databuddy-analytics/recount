@@ -1,6 +1,9 @@
 import type { Movement } from "./actions";
 import type { ActionTarget } from "./timeline";
 import {
+	EDITABLE,
+	type Field,
+	hasAncestor,
 	incrementalEvent,
 	isElement,
 	isField,
@@ -49,7 +52,7 @@ import {
 	scrollInterval,
 	type SelectionRange,
 } from "./events";
-import { maskInput } from "./privacy";
+import { markEdited, maskEditable, maskField } from "./privacy";
 
 function sampleChanges(
 	interval: number,
@@ -143,9 +146,10 @@ function observeInputs(
 	let typing: Event | undefined;
 	let fallback: number | undefined;
 
-	function publish(field: Element, data: InputData) {
+	function publish(field: Element, data: InputData, typed = false) {
 		const last = lastInput.get(field);
 		if (
+			!typed &&
 			last?.id === data.id &&
 			last.text === data.text &&
 			last.isChecked === data.isChecked &&
@@ -165,7 +169,7 @@ function observeInputs(
 			!edit.field.classList.contains("rr-ignore") &&
 			idFor(edit.field, "commit") === edit.data.id
 		) {
-			publish(edit.field, edit.data);
+			publish(edit.field, edit.data, true);
 		}
 	}
 	function finishInput() {
@@ -180,6 +184,10 @@ function observeInputs(
 		if (!isField(field)) {
 			return;
 		}
+		markEdited(field);
+		record(field, userTriggered, event);
+	}
+	function record(field: Field, userTriggered = false, event?: Event) {
 		if (event) {
 			pending = undefined;
 		} else if (pending?.field === field) {
@@ -191,7 +199,7 @@ function observeInputs(
 					!field.classList.contains("rr-ignore") &&
 					idFor(field, "queued") === pending.data.id
 				) {
-					pending.data.text = maskInput(field.value);
+					pending.data.text = maskField(field);
 					pending.data.isChecked = isTag(field, "input") && field.checked;
 				}
 				return;
@@ -208,7 +216,7 @@ function observeInputs(
 		const data: InputData = {
 			source: SOURCE_INPUT,
 			id,
-			text: isTag(field, "select") ? "" : maskInput(field.value),
+			text: isTag(field, "select") ? "" : maskField(field),
 			isChecked: isTag(field, "input") && field.checked,
 			userTriggered,
 		};
@@ -280,7 +288,10 @@ function observeInputs(
 					form
 				);
 				for (const field of fields) {
-					input(field);
+					if (isField(field)) {
+						markEdited(field, false);
+						record(field);
+					}
 				}
 			}
 		}
@@ -541,6 +552,11 @@ function observeSelection({ view, options, idFor, send }: Capture) {
 		if (!selection || (!selected && selection.isCollapsed)) {
 			return;
 		}
+		// A cursor's position in typed text would tell its length, so it moves to an end of the mask.
+		const offsetIn = (node: Node, offset: number) =>
+			offset && node.nodeType === 3 && hasAncestor(node, EDITABLE)
+				? maskEditable(node.nodeValue ?? "").length
+				: offset;
 		const ranges: SelectionRange[] = [];
 		for (let i = 0; i < selection.rangeCount; i++) {
 			const range = selection.getRangeAt(i);
@@ -550,8 +566,8 @@ function observeSelection({ view, options, idFor, send }: Capture) {
 				ranges.push({
 					start,
 					end,
-					startOffset: range.startOffset,
-					endOffset: range.endOffset,
+					startOffset: offsetIn(range.startContainer, range.startOffset),
+					endOffset: offsetIn(range.endContainer, range.endOffset),
 				});
 			}
 		}

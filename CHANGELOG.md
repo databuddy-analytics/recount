@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3
+
+- Stop reading what fields hold. Every filled field now records the same eight-character mask, so a recording no longer shows how long a password or card number is. Emptied fields without a placeholder or `required` keep showing the mask.
+- Record text in editable areas, and the `value` attribute of custom elements, with the same mask. Selections there no longer show how much was typed.
+- Existing recordings and the file format are unchanged.
+
 ## 1.1.2
 
 - Mask `aria-valuenow`, where date and number fields built from editable elements repeat what someone types, and `download` file names.

@@ -13,7 +13,7 @@ import {
 	type SerializedElement,
 	type SerializedNode,
 } from "../src/events";
-import { expect, test, type Page } from "@playwright/test";
+import { test as base, expect, type Page, type Route } from "@playwright/test";
 import fixtures from "./rrweb.json" with { type: "json" };
 import { encodeRecount, parseRecount } from "../src/format";
 import vectors from "../format/vectors.json" with { type: "json" };
@@ -35,7 +35,123 @@ declare global {
 	}
 }
 
+/** Reports each time Recount's own code, not the page's, reads what a field holds. */
+function reportFieldReads() {
+	const report = (what: string) => {
+		const caller = (new Error("read").stack ?? "")
+			.split("\n")
+			.filter((line) => /:\d+:\d+\)?\s*$/.test(line))
+			// Playwright's WebKit names every init script bootstrap.js.
+			.find((line) => !/field-reads\.js|bootstrap\.js/.test(line));
+		if (
+			caller?.includes("recount-bundle.js") &&
+			// The player reads its own sandboxed copy, which only ever holds masks.
+			!window.frameElement?.hasAttribute("sandbox")
+		) {
+			console.error(`FIELD_READ ${what} ${caller.trim()}`);
+		}
+	};
+	const typed = (node: unknown): node is Element =>
+		node instanceof HTMLTextAreaElement ||
+		(node instanceof HTMLInputElement &&
+			!/^(?:button|checkbox|image|radio|reset|submit)$/.test(node.type));
+	for (const [prototype, keys] of [
+		[
+			HTMLInputElement.prototype,
+			[
+				"value",
+				"valueAsNumber",
+				"valueAsDate",
+				"defaultValue",
+				"files",
+				"selectionStart",
+				"selectionEnd",
+			],
+		],
+		[
+			HTMLTextAreaElement.prototype,
+			["value", "defaultValue", "textLength", "selectionStart", "selectionEnd"],
+		],
+		[
+			HTMLSelectElement.prototype,
+			["value", "selectedIndex", "selectedOptions"],
+		],
+	] as const) {
+		for (const key of keys) {
+			const own = Object.getOwnPropertyDescriptor(prototype, key);
+			const read = own?.get;
+			if (own && read) {
+				Object.defineProperty(prototype, key, {
+					...own,
+					get(this: Element) {
+						report(key);
+						return read.call(this);
+					},
+				});
+			}
+		}
+	}
+	const { getAttribute } = Element.prototype;
+	Element.prototype.getAttribute = function (name) {
+		if (name.toLowerCase() === "value" && typed(this)) {
+			report("value attribute");
+		}
+		return getAttribute.call(this, name);
+	};
+	const oldValue = Object.getOwnPropertyDescriptor(
+		MutationRecord.prototype,
+		"oldValue"
+	);
+	const readOld = oldValue?.get;
+	if (oldValue && readOld) {
+		Object.defineProperty(MutationRecord.prototype, "oldValue", {
+			...oldValue,
+			get(this: MutationRecord) {
+				if (this.attributeName === "value" && typed(this.target)) {
+					report("previous value attribute");
+				}
+				return readOld.call(this);
+			},
+		});
+	}
+	window.FormData = new Proxy(FormData, {
+		construct(target, args) {
+			report("FormData");
+			return Reflect.construct(target, args);
+		},
+	});
+}
+
+const test = base.extend<{ fieldReadGuard: undefined }>({
+	fieldReadGuard: [
+		async ({ page }, use) => {
+			const reads = new Set<string>();
+			page.on("console", (message) => {
+				if (message.text().startsWith("FIELD_READ")) {
+					reads.add(message.text());
+				}
+			});
+			await page.addInitScript({
+				content: `(${reportFieldReads})();\n//# sourceURL=field-reads.js`,
+			});
+			await use(undefined);
+			expect([...reads], "Recount read what a field holds").toEqual([]);
+		},
+		{ auto: true },
+	],
+});
+
 let bundle: string;
+
+/** Loads a script from an address, because WebKit leaves inline scripts unnamed in the stacks the guard reads. */
+async function addBundle(page: Page, body = bundle) {
+	const url = "https://shop.example.test/recount-bundle.js";
+	const serve = (route: Route) =>
+		route.fulfill({ contentType: "text/javascript", body });
+	await page.route(url, serve);
+	await page.addScriptTag({ url });
+	await page.unroute(url, serve);
+}
 test.beforeAll(() => {
 	bundle = execFileSync(
 		"bun",
@@ -52,6 +168,27 @@ test.beforeAll(() => {
 		],
 		{ cwd: import.meta.dirname, encoding: "utf-8" }
 	);
+});
+
+test("the field read guard notices a read from the bundle", async ({
+	browser,
+}) => {
+	const page = await browser.newPage();
+	const reads: string[] = [];
+	page.on("console", (message) => reads.push(message.text()));
+	await page.addInitScript({
+		content: `(${reportFieldReads})();\n//# sourceURL=field-reads.js`,
+	});
+	await page.goto("about:blank");
+	await page.setContent('<input value="synthetic">');
+	await addBundle(
+		page,
+		'const f = document.querySelector("input"); f.value; f.getAttribute("value"); f.matches(":placeholder-shown");'
+	);
+	await expect
+		.poll(() => reads.map((read) => read.split(" ").slice(0, 2).join(" ")))
+		.toEqual(["FIELD_READ value", "FIELD_READ value"]);
+	await page.close();
 });
 
 test("the built reader and writer pass the interchange examples without dynamic code generation", async ({
@@ -109,12 +246,12 @@ async function loadApp(page: Page) {
 		document.body.innerHTML =
 			'<main data-replay-unmask><label>Address<input></label><button>Save</button><p>Pending</p><section data-replay-block>private-order</section></main><div id="playback"></div>';
 	});
+	await addBundle(page);
 	const requests: string[] = [];
 	await page.route(/^https?:/, (route) => {
 		requests.push(route.request().url());
 		return route.abort();
 	});
-	await page.addScriptTag({ content: bundle });
 	return requests;
 }
 
@@ -164,7 +301,7 @@ test("an independent app records a checkout and replays it without the tracker o
 		window.checkoutPlayer.seek(window.checkoutPlayer.duration)
 	);
 	await expect(frame.locator("p")).toHaveText("Saved");
-	await expect(frame.locator("input")).toHaveValue("************");
+	await expect(frame.locator("input")).toHaveValue("********");
 	await page.evaluate(() => window.checkoutPlayer.seek(0));
 	await expect(frame.locator("input")).toHaveValue("");
 	await page.evaluate(() => window.checkoutPlayer.destroy());
@@ -326,7 +463,7 @@ test("masked quantities stay visible on number inputs and clearing restores the 
 		player.destroy();
 		return values;
 	});
-	expect(steps).toEqual(["*****", "***", "***", "*** ****", "*** ****"]);
+	expect(steps).toEqual(["********", "********", "********", "*** ****"]);
 });
 
 test("masked typing arrives before blur and stop drains each change once", async ({
@@ -347,7 +484,7 @@ test("masked typing arrives before blur and stop drains each change once", async
 				event.type === 3 && event.data.source === 5 ? [event.data.text] : []
 			)
 		)
-	).toEqual(["*", "**", "***", "****"]);
+	).toEqual(["********", "********", "********", "********"]);
 	const events = await page.evaluate(() => {
 		const status = document.querySelector("p");
 		if (!status) {
@@ -366,7 +503,7 @@ test("masked typing arrives before blur and stop drains each change once", async
 				? [event.data.text]
 				: []
 		)
-	).toEqual(["*", "**", "***", "****"]);
+	).toEqual(["********", "********", "********", "********"]);
 	expect(JSON.stringify(events)).toContain("Edited");
 	expect(JSON.stringify(events)).not.toMatch(/road|After stop/);
 });
@@ -1257,10 +1394,10 @@ test("snapshots preserve form masking, shadow text and independent style changes
 		light: "Subtotal",
 		prototype: "card",
 		constructorName: "item",
-		textarea: "************",
+		textarea: "********",
 		choice: -1,
 		muted: true,
-		shadow: "In stock************",
+		shadow: "In stock********",
 		color: "blue",
 		priority: "important",
 		old: "",
@@ -1561,10 +1698,10 @@ test("a second edit after blur survives an identical mask without duplicating ch
 			? [e.data.text]
 			: []
 	);
-	expect(inputs).toEqual(["*****", "*****"]);
+	expect(inputs).toEqual(["********", "********"]);
 });
 
-test("change-only input records the final masked length on change and when hidden", async ({
+test("change-only input records each finished edit on change and when hidden", async ({
 	page,
 }) => {
 	await loadApp(page);
@@ -1596,7 +1733,7 @@ test("change-only input records the final masked length on change and when hidde
 				? [event.data.text]
 				: []
 		)
-	).toEqual(["****", "*******"]);
+	).toEqual(["********", "********"]);
 	expect(JSON.stringify(events)).not.toContain("road");
 });
 
@@ -1676,10 +1813,7 @@ for (const mode of [true, "change"] as const) {
 				...(mode === true ? [["message", true]] : []),
 				["message", true],
 			],
-			raw:
-				mode === true
-					? ["*", "**", "***", "***", "*", "***"]
-					: ["***", "***", "***"],
+			raw: Array.from({ length: mode === true ? 6 : 3 }, () => "********"),
 		});
 	});
 }
@@ -2063,7 +2197,7 @@ test("field names cannot hide a form's attributes during capture", async ({
 	expect(result).toEqual({
 		className: "submitted",
 		snapshots: 1,
-		value: "************",
+		value: "********",
 		leaked: false,
 	});
 });
@@ -2156,7 +2290,7 @@ test("form field names cannot redirect traversal or hide submits and resets", as
 		actions: ["submit/form/delivery", "reset/form/delivery"],
 		fields: 14,
 		removes: 1,
-		value: "*",
+		value: "********",
 		order: true,
 		hover: true,
 		leaked: false,
@@ -4955,7 +5089,7 @@ test("reset restores masked fields on immediate stop and respects cancellation",
 	});
 	expect(result).toEqual({
 		canceled: 0,
-		state: ["*", true, "*******"],
+		state: ["********", true, "********"],
 		leaked: false,
 	});
 });
@@ -7173,7 +7307,7 @@ test("native form edits update masked playback and release the original methods"
 		};
 	});
 	expect(result).toEqual({
-		values: ["******", "**", "**", "***"],
+		values: ["********", "********", "********", "********"],
 		private: false,
 		restored: true,
 	});
@@ -7231,4 +7365,145 @@ test("a focused field reused across orders keeps each edit and its notice", asyn
 	expect(
 		visual.flatMap((e) => (e.kind === "changes" ? (e.notices ?? []) : []))
 	).toMatchObject([{ context: "west", label: "saved", role: "status" }]);
+});
+
+test("what a visitor types leaves the same recording whatever its length", async ({
+	page,
+}) => {
+	async function recordTyping(card: string, note: string, tag: string) {
+		await loadApp(page);
+		await page.evaluate(() => {
+			document.body.innerHTML = `<input id="card"><input id="cvc" type="password">
+				<textarea id="note"></textarea><div id="editor" contenteditable><p>x</p></div><promo-code value="x"></promo-code>`;
+			const cardField = document.querySelector("#card");
+			// React keeps the attribute in step with what is typed.
+			cardField?.addEventListener("input", () => {
+				if (cardField instanceof HTMLInputElement) {
+					cardField.setAttribute("value", cardField.value);
+				}
+			});
+			window.checkoutEvents = [];
+			window.checkoutRecorder = window.replayApp.record({
+				maskText: false,
+				recordPointer: false,
+				recordScroll: false,
+				emit: (event) => window.checkoutEvents.push(event),
+			});
+		});
+		await page.locator("#card").fill(card);
+		await page.locator("#cvc").fill(card);
+		await page.locator("#note").fill(note);
+		await page.evaluate(
+			([text, code]) => {
+				const editor = document.querySelector("#editor p")?.firstChild;
+				if (!editor) {
+					throw new Error("Missing editor");
+				}
+				editor.nodeValue = text ?? "";
+				document.querySelector("promo-code")?.setAttribute("value", code ?? "");
+				getSelection()?.setBaseAndExtent(editor, 0, editor, text?.length ?? 0);
+			},
+			[note, tag]
+		);
+		await page.evaluate(
+			() => new Promise((resolve) => requestAnimationFrame(resolve))
+		);
+		return page.evaluate(() => {
+			window.checkoutRecorder.snapshot();
+			window.checkoutRecorder.stop();
+			// A browser can report one selection twice.
+			return [
+				...new Set(
+					window.checkoutEvents.map(({ type, data }) =>
+						JSON.stringify({ type, data })
+					)
+				),
+			];
+		});
+	}
+	const short = await recordTyping("42", "hi", "A1");
+	const long = await recordTyping(
+		"4242424242424242",
+		"leave it by the door",
+		"SPRING25"
+	);
+	expect(long).toEqual(short);
+	expect(long.join()).toContain("********");
+	expect(long.join()).not.toMatch(/4242|door|SPRING/);
+});
+
+test("playback shows a field as empty when the browser says so without its value", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const shown = await page.evaluate(() => {
+		document.body.innerHTML = `<input placeholder="Code"><input required><input><input value=""><input value="Paris">
+			<textarea placeholder="Note"></textarea><input required disabled><input type="submit" value="Pay now"><aside></aside>`;
+		const fields = [
+			...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+				"input,textarea"
+			),
+		];
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		const root = document.querySelector("aside");
+		if (!root) {
+			throw new Error("Missing playback root");
+		}
+		const player = window.replayApp.createPlayer({ root, events: [] });
+		const read = () => {
+			player.append(events.splice(0));
+			player.seek(player.duration);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			return [
+				...(doc?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+					"input,textarea"
+				) ?? []),
+			].map((field) => field.value);
+		};
+		const before = read();
+		for (const field of fields.slice(0, 3)) {
+			field.value = "typed";
+		}
+		const filled = read();
+		for (const field of fields.slice(0, 3)) {
+			field.value = "";
+		}
+		const cleared = read();
+		recorder.stop();
+		player.destroy();
+		return { before, filled, cleared };
+	});
+	const mask = "********";
+	const rest = ["", mask, "", "", "*******"];
+	expect(shown).toEqual({
+		before: ["", "", "", ...rest],
+		filled: [mask, mask, mask, ...rest],
+		// Nothing tells that the third one, with no placeholder and not required, was emptied.
+		cleared: ["", "", mask, ...rest],
+	});
+});
+
+test("typing in an editable area still counts as activity", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		document.body.innerHTML = "<div contenteditable><p>Draft</p></div>";
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	await page.locator("p").click();
+	await page.keyboard.type("abc");
+	const texts = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		return window.checkoutEvents.flatMap((event) =>
+			event.type === 3 && event.data.source === 0
+				? event.data.texts.map(({ value }) => value)
+				: []
+		);
+	});
+	expect(texts).toEqual(["********", "********", "********"]);
 });
