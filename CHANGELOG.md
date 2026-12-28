@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.5
+
+- Record at most one edit a second in an editable area whose page rewrites the text on every key, as in any other.
+- Leave out how far a frame scrolls when its whole body is an editor.
+
 ## 1.1.4
 
 - Leave out how far editable areas scroll, which told how much was typed in them.

@@ -1001,6 +1001,7 @@ function observeDocument(
 				) {
 					adds.delete(replacement);
 					ids.set(replacement, id);
+					typedTexts.replace(removed, replacement);
 					texts.set(replacement, texts.get(removed) ?? removed.nodeValue);
 					texts.delete(removed);
 					continue;
@@ -1318,7 +1319,12 @@ function observeDocument(
 	const snapshot: ReplayEvent = {
 		type: EVENT_FULL_SNAPSHOT,
 		timestamp,
-		data: { node, initialOffset: { top: scrollY, left: scrollX } },
+		data: {
+			node,
+			initialOffset: hidesScroll(document)
+				? { top: 0, left: 0 }
+				: { top: scrollY, left: scrollX },
+		},
 	};
 	emit(snapshot, document.baseURI);
 	watch(document);

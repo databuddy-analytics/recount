@@ -13,7 +13,7 @@ import type {
 	SerializedNode,
 	StyleChange,
 } from "./events";
-import { inEditable, isTag, localName } from "./observers";
+import { inEditable, isTag, localName, nodeProperty } from "./observers";
 
 export type MaskPath = (pathname: string) => string;
 
@@ -170,7 +170,14 @@ export function isTypedField(
 
 /** A field or an editor scrolls as far as what is typed in it is long. */
 export function hidesScroll(node: Node) {
-	return isTypedField(node) || inEditable(node);
+	const parent = nodeProperty(node, "parentNode");
+	const doc = [node, parent].find(
+		(candidate) =>
+			candidate && nodeProperty(candidate, "nodeType") === DOCUMENT_NODE_TYPE
+	);
+	// An editor that fills a frame is its body, and the frame's document scrolls instead.
+	const body = doc && Reflect.get(Document.prototype, "body", doc);
+	return isTypedField(node) || inEditable(body ?? node);
 }
 
 export function markEdited(field: Element, changed = true) {
@@ -208,6 +215,7 @@ export function maskField(field: Element): string {
 }
 
 const REPEATED_EDIT_MS = 1000;
+const DOCUMENT_NODE_TYPE = 9;
 
 /**
  * Edits of a masked text all look the same, so their number would tell its length. One a second still
@@ -224,6 +232,13 @@ export function createRepeatFinder() {
 			}
 			kept.set(node, { text, at });
 			return false;
+		},
+		/** A page that rewrites a text on every key puts a new node in its place. */
+		replace(node: Node, replacement: Node) {
+			const last = kept.get(node);
+			if (last) {
+				kept.set(replacement, last);
+			}
 		},
 		forget(node: Node) {
 			kept.delete(node);
