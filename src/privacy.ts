@@ -13,7 +13,7 @@ import type {
 	SerializedNode,
 	StyleChange,
 } from "./events";
-import { localName } from "./observers";
+import { isTag, localName } from "./observers";
 
 export type MaskPath = (pathname: string) => string;
 
@@ -147,14 +147,98 @@ function decodeCss(value: string) {
 	});
 }
 
-export function maskInput(value: string): string {
-	return "*".repeat(value.length);
+/** Stands for anything someone typed. One size, so it says nothing about what is behind it. */
+export const FIELD_MASK = "********";
+const UNTYPED_INPUTS = new Set([
+	"button",
+	"checkbox",
+	"image",
+	"radio",
+	"reset",
+	"submit",
+]);
+const edited = new WeakSet<Element>();
+
+export function isTypedField(
+	node: object | null | undefined
+): node is HTMLInputElement | HTMLTextAreaElement {
+	return (
+		isTag(node, "textarea") ||
+		(isTag(node, "input") && !UNTYPED_INPUTS.has(node.type))
+	);
+}
+
+export function markEdited(field: Element, changed = true) {
+	if (changed) {
+		edited.add(field);
+	} else {
+		edited.delete(field);
+	}
+}
+
+/**
+ * Whether a field is filled, asked of the browser without reading the value. An edited field without a
+ * placeholder or `required` counts as filled, because nothing else tells that it was emptied.
+ */
+export function maskField(field: Element): string {
+	const matches = (selector: string) =>
+		Element.prototype.matches.call(field, selector);
+	if (isTypedField(field)) {
+		if (
+			matches(":placeholder-shown") ||
+			(field.willValidate && field.validity.valueMissing)
+		) {
+			return "";
+		}
+		if (
+			edited.has(field) ||
+			(field.required && field.willValidate) ||
+			(isTag(field, "textarea") && field.firstChild) ||
+			matches('[placeholder]:not([placeholder=""])')
+		) {
+			return FIELD_MASK;
+		}
+	}
+	return matches('[value]:not([value=""])') ? FIELD_MASK : "";
+}
+
+const REPEATED_EDIT_MS = 1000;
+
+/**
+ * Edits of a masked text all look the same, so their number would tell its length. One a second still
+ * shows that someone is typing.
+ */
+export function createRepeatFinder() {
+	let kept = new WeakMap<Node, { text: string; at: number }>();
+	return {
+		repeats(node: Node, text: string) {
+			const last = kept.get(node);
+			const at = Date.now();
+			if (last?.text === text && at - last.at < REPEATED_EDIT_MS) {
+				return true;
+			}
+			kept.set(node, { text, at });
+			return false;
+		},
+		forget(node: Node) {
+			kept.delete(node);
+		},
+		/** The first edit after a click can be the page's answer to it. */
+		reset() {
+			kept = new WeakMap();
+		},
+	};
+}
+
+/** Text in an editable area, where the page's own text and typed text can't be told apart. */
+export function maskEditable(text: string): string {
+	return text.trim() ? FIELD_MASK : text;
 }
 
 export function maskText(text: string): string {
 	return WHITESPACE.test(text)
 		? text.replace(NON_WHITESPACE, "*")
-		: maskInput(text);
+		: "*".repeat(text.length);
 }
 
 function masksText(key: string): boolean {
@@ -341,7 +425,9 @@ function cleanAttributes(
 					!isNumericDisplay(tag) ||
 					!Number.isFinite(Number(value))
 				) {
-					input[name] = maskInput(value);
+					input[name] = tag?.includes("-")
+						? value && FIELD_MASK
+						: "*".repeat(value.length);
 				}
 			} else if (masksText(key)) {
 				input[name] = maskText(value);
@@ -413,7 +499,7 @@ export function cleanRecorderEvent(
 					options.base
 				);
 			} else if (clean.data.source === SOURCE_INPUT) {
-				clean.data.text = maskInput(clean.data.text);
+				clean.data.text &&= FIELD_MASK;
 			}
 		}
 		return clean;

@@ -8,7 +8,9 @@ import {
 	isTag,
 	hasAncestor,
 	incrementalEvent,
+	inEditable,
 	BLOCKED,
+	EDITABLE,
 	BLOCK_CLASS,
 	MASK_CLASS,
 	composedParent,
@@ -21,10 +23,12 @@ import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
 	EVENT_META,
+	MOUSE_CLICK,
 	NODE_DOCUMENT,
 	NODE_DOCUMENT_TYPE,
 	NODE_ELEMENT,
 	NODE_TEXT,
+	SOURCE_MOUSE_INTERACTION,
 	SOURCE_MUTATION,
 	SOURCE_SCROLL,
 } from "./codes";
@@ -43,8 +47,12 @@ import type { observeInteractions } from "./interactions";
 import {
 	cleanRecorderEvent,
 	cleanStyleUrls,
+	createRepeatFinder,
 	ignoredAttribute,
 	isNumericDisplay,
+	isTypedField,
+	maskEditable,
+	maskField,
 	maskText,
 	unchangedAttribute,
 	type MaskPath,
@@ -62,7 +70,6 @@ interface WatchedRoot {
 
 const ATTRIBUTE_PROTOTYPE: object = Object.freeze(Object.create(null));
 const PRIVATE_TAGS = ["textarea", "title"];
-const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
 const PRIVATE = `${PRIVATE_TAGS.join(",")},${EDITABLE},.rr-mask`;
 const UNMASK = "[data-replay-unmask]";
 
@@ -378,6 +385,8 @@ function observeDocument(
 		return id;
 	}
 	const elementMethods = Element.prototype;
+	const typedTexts = createRepeatFinder();
+	const sentValues = new WeakMap<Element, string>();
 
 	const roots = new Map<Root, WatchedRoot>();
 	function forDocument(doc: Document, visit: (state: WatchedRoot) => void) {
@@ -433,11 +442,13 @@ function observeDocument(
 			})
 		: undefined;
 	const textPolicy = (node: Node) =>
-		protectedBy(node, PRIVATE)
-			? "private"
-			: config.maskText === false || hasAncestor(node, UNMASK)
-				? "visible"
-				: "masked";
+		inEditable(node)
+			? "typed"
+			: protectedBy(node, PRIVATE)
+				? "private"
+				: config.maskText === false || hasAncestor(node, UNMASK)
+					? "visible"
+					: "masked";
 	type Policy = ReturnType<typeof textPolicy>;
 	const inlineStyles = observers.styles?.edited ?? new WeakSet<Node>();
 	function wholeStyle(node: Element) {
@@ -488,22 +499,25 @@ function observeDocument(
 		sheet.replaceSync(source);
 		return sheetText(sheet, config.maskPath) ?? "";
 	}
+	function maskAs(policy: Policy, value: string) {
+		if (policy === "typed") {
+			return maskEditable(value);
+		}
+		return policy === "visible" ? value : maskText(value);
+	}
 	function serializeText(
 		node: Node,
 		policy: Policy,
 		parent: string | undefined
 	) {
 		const value = node.nodeValue ?? "";
-		if (config.recordInputs === false && parent === "textarea") {
-			return "";
-		}
 		if (parent === "style") {
 			if (CSS_IMPORT.test(value)) {
 				return "";
 			}
 			return cleanStyleUrls(value, config.maskPath, node.baseURI);
 		}
-		return policy === "visible" ? value : maskText(value);
+		return maskAs(policy, value);
 	}
 	function textNode(
 		node: Node,
@@ -568,6 +582,7 @@ function observeDocument(
 			return;
 		}
 		const id = assignId(node, ids);
+		const typedField = isTypedField(node);
 		const hasAttributes = elementMethods.hasAttributes.call(node);
 		const attrs: Attributes = Object.create(ATTRIBUTE_PROTOTYPE);
 		const result: SerializedNode = {
@@ -596,7 +611,9 @@ function observeDocument(
 		}
 		if (hasAttributes) {
 			for (const name of elementMethods.getAttributeNames.call(node)) {
-				attrs[name] = elementMethods.getAttribute.call(node, name);
+				if (!(typedField && name === "value")) {
+					attrs[name] = elementMethods.getAttribute.call(node, name);
+				}
 			}
 			if (attrs.value != null && privateDisplay(node)) {
 				delete attrs.value;
@@ -614,15 +631,18 @@ function observeDocument(
 				if (config.recordInputs === false) {
 					delete attrs.value;
 					delete attrs.checked;
-				} else if (isTag(node, "input")) {
-					attrs.value = node.value;
+					break;
+				}
+				if (typedField) {
+					attrs.value = maskField(node);
+					sentValues.set(node, attrs.value);
+				}
+				if (isTag(node, "input")) {
 					if (node.checked) {
 						attrs.checked = true;
 					} else {
 						delete attrs.checked;
 					}
-				} else if (isTag(node, "textarea")) {
-					attrs.value = node.value;
 				}
 				break;
 			case "video":
@@ -671,7 +691,7 @@ function observeDocument(
 				layout.observe(document.documentElement);
 			}
 			pendingScrolls.set(id, node);
-		} else {
+		} else if (!typedField) {
 			const { x, y } = scrollPosition(node);
 			if (x) {
 				attrs.rr_scrollLeft = x;
@@ -680,6 +700,10 @@ function observeDocument(
 				attrs.rr_scrollTop = y;
 			}
 		}
+		// Its value shows instead, and frameworks rewrite the text inside on every key.
+		if (tagName === "textarea") {
+			return result;
+		}
 		const form = tagName === "form";
 		const root = form ? null : node.shadowRoot;
 		const first = form ? nodeProperty(node, "firstChild") : node.firstChild;
@@ -687,13 +711,16 @@ function observeDocument(
 			return result;
 		}
 		let childPolicy: Policy = policy;
-		if (policy !== "private") {
+		if (
+			hasAttributes &&
+			attrs.contenteditable != null &&
+			elementMethods.matches.call(node, EDITABLE)
+		) {
+			childPolicy = "typed";
+		} else if (policy !== "private" && policy !== "typed") {
 			if (
 				PRIVATE_TAGS.includes(tagName) ||
-				(typeof attrs.class === "string" && MASK_CLASS.test(attrs.class)) ||
-				(hasAttributes &&
-					attrs.contenteditable != null &&
-					elementMethods.matches.call(node, EDITABLE))
+				(typeof attrs.class === "string" && MASK_CLASS.test(attrs.class))
 			) {
 				childPolicy = "private";
 			} else if (hasAttributes && attrs["data-replay-unmask"] != null) {
@@ -818,7 +845,10 @@ function observeDocument(
 				const attrs: Record<string, string | null> =
 					changed.get(target) ?? Object.create(ATTRIBUTE_PROTOTYPE);
 				if (!(key in attrs)) {
-					attrs[key] = record.oldValue;
+					attrs[key] =
+						key === "value" && isTypedField(target)
+							? (sentValues.get(target) ?? null)
+							: record.oldValue;
 					changed.set(target, attrs);
 				}
 			} else if (
@@ -828,10 +858,13 @@ function observeDocument(
 			) {
 				return;
 			} else if (record.type === "characterData") {
+				if (isTag(target.parentNode, "textarea")) {
+					return;
+				}
 				if (!texts.has(target)) {
 					texts.set(target, record.oldValue);
 				}
-			} else {
+			} else if (!isTag(target, "textarea")) {
 				if (record.removedNodes.length) {
 					removals.push(record);
 				}
@@ -864,7 +897,10 @@ function observeDocument(
 			const tag = localName(target);
 			let patch: AttributeMutation["attributes"] | undefined;
 			for (const key of Object.keys(attributes)) {
-				const value = elementMethods.getAttribute.call(target, key);
+				const typedValue = key === "value" && isTypedField(target);
+				const value = typedValue
+					? maskField(target)
+					: elementMethods.getAttribute.call(target, key);
 				const old = attributes[key] ?? null;
 				if (
 					boundaryChanged(target, key, old, value) &&
@@ -889,6 +925,9 @@ function observeDocument(
 					visibleParent = parent;
 					patch = attributes;
 					data.attributes.push({ id, attributes });
+				}
+				if (typedValue) {
+					sentValues.set(target, value ?? "");
 				}
 				if (key === "data-replay-label") {
 					(relabeled ??= new Set()).add(target);
@@ -1035,12 +1074,17 @@ function observeDocument(
 			const policy = textPolicy(node);
 			const parent = node.parentElement?.localName;
 			const value = serializeText(node, policy, parent);
-			if (
-				parent !== "style" &&
-				old?.length === value.length &&
-				(policy === "visible" ? old : maskText(old)) === value
-			) {
-				return;
+			if (parent !== "style") {
+				if (policy === "typed") {
+					if (typedTexts.repeats(node, value)) {
+						return;
+					}
+				} else if (
+					old?.length === value.length &&
+					maskAs(policy, old) === value
+				) {
+					return;
+				}
 			}
 			data.texts.push({ id, value });
 		});
@@ -1186,6 +1230,13 @@ function observeDocument(
 				return local.aborted ? undefined : idFor(node);
 			},
 			(event) => {
+				if (
+					event.type === EVENT_INCREMENTAL_SNAPSHOT &&
+					event.data.source === SOURCE_MOUSE_INTERACTION &&
+					event.data.type === MOUSE_CLICK
+				) {
+					typedTexts.reset();
+				}
 				if (!local.aborted) {
 					emit(event);
 				} else {
