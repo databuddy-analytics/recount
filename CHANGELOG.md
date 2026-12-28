@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.4
+
+- Leave out how far editable areas scroll, which told how much was typed in them.
+
 ## 1.1.3
 
 - Stop reading what fields hold. Every filled field now records the same eight-character mask, so a recording no longer shows how long a password or card number is. Emptied fields without a placeholder or `required` keep showing the mask.
