@@ -8,6 +8,7 @@ import {
 	isTag,
 	hasAncestor,
 	incrementalEvent,
+	inEditable,
 	BLOCKED,
 	EDITABLE,
 	BLOCK_CLASS,
@@ -22,10 +23,12 @@ import {
 	EVENT_FULL_SNAPSHOT,
 	EVENT_INCREMENTAL_SNAPSHOT,
 	EVENT_META,
+	MOUSE_CLICK,
 	NODE_DOCUMENT,
 	NODE_DOCUMENT_TYPE,
 	NODE_ELEMENT,
 	NODE_TEXT,
+	SOURCE_MOUSE_INTERACTION,
 	SOURCE_MUTATION,
 	SOURCE_SCROLL,
 } from "./codes";
@@ -44,6 +47,7 @@ import type { observeInteractions } from "./interactions";
 import {
 	cleanRecorderEvent,
 	cleanStyleUrls,
+	createRepeatFinder,
 	ignoredAttribute,
 	isNumericDisplay,
 	isTypedField,
@@ -381,6 +385,7 @@ function observeDocument(
 		return id;
 	}
 	const elementMethods = Element.prototype;
+	const typedTexts = createRepeatFinder();
 	const sentValues = new WeakMap<Element, string>();
 
 	const roots = new Map<Root, WatchedRoot>();
@@ -437,13 +442,13 @@ function observeDocument(
 			})
 		: undefined;
 	const textPolicy = (node: Node) =>
-		protectedBy(node, PRIVATE)
-			? hasAncestor(node, EDITABLE)
-				? "typed"
-				: "private"
-			: config.maskText === false || hasAncestor(node, UNMASK)
-				? "visible"
-				: "masked";
+		inEditable(node)
+			? "typed"
+			: protectedBy(node, PRIVATE)
+				? "private"
+				: config.maskText === false || hasAncestor(node, UNMASK)
+					? "visible"
+					: "masked";
 	type Policy = ReturnType<typeof textPolicy>;
 	const inlineStyles = observers.styles?.edited ?? new WeakSet<Node>();
 	function wholeStyle(node: Element) {
@@ -505,9 +510,6 @@ function observeDocument(
 		policy: Policy,
 		parent: string | undefined
 	) {
-		if (parent === "textarea") {
-			return "";
-		}
 		const value = node.nodeValue ?? "";
 		if (parent === "style") {
 			if (CSS_IMPORT.test(value)) {
@@ -689,7 +691,7 @@ function observeDocument(
 				layout.observe(document.documentElement);
 			}
 			pendingScrolls.set(id, node);
-		} else {
+		} else if (!typedField) {
 			const { x, y } = scrollPosition(node);
 			if (x) {
 				attrs.rr_scrollLeft = x;
@@ -697,6 +699,10 @@ function observeDocument(
 			if (y) {
 				attrs.rr_scrollTop = y;
 			}
+		}
+		// Its value shows instead, and frameworks rewrite the text inside on every key.
+		if (tagName === "textarea") {
+			return result;
 		}
 		const form = tagName === "form";
 		const root = form ? null : node.shadowRoot;
@@ -858,7 +864,7 @@ function observeDocument(
 				if (!texts.has(target)) {
 					texts.set(target, record.oldValue);
 				}
-			} else {
+			} else if (!isTag(target, "textarea")) {
 				if (record.removedNodes.length) {
 					removals.push(record);
 				}
@@ -1068,14 +1074,17 @@ function observeDocument(
 			const policy = textPolicy(node);
 			const parent = node.parentElement?.localName;
 			const value = serializeText(node, policy, parent);
-			if (
-				parent !== "style" &&
-				// Typing in an editable area counts as activity though its mask stays the same.
-				policy !== "typed" &&
-				old?.length === value.length &&
-				maskAs(policy, old) === value
-			) {
-				return;
+			if (parent !== "style") {
+				if (policy === "typed") {
+					if (typedTexts.repeats(node, value)) {
+						return;
+					}
+				} else if (
+					old?.length === value.length &&
+					maskAs(policy, old) === value
+				) {
+					return;
+				}
 			}
 			data.texts.push({ id, value });
 		});
@@ -1221,6 +1230,13 @@ function observeDocument(
 				return local.aborted ? undefined : idFor(node);
 			},
 			(event) => {
+				if (
+					event.type === EVENT_INCREMENTAL_SNAPSHOT &&
+					event.data.source === SOURCE_MOUSE_INTERACTION &&
+					event.data.type === MOUSE_CLICK
+				) {
+					typedTexts.reset();
+				}
 				if (!local.aborted) {
 					emit(event);
 				} else {

@@ -202,6 +202,34 @@ export function maskField(field: Element): string {
 	return matches('[value]:not([value=""])') ? FIELD_MASK : "";
 }
 
+const REPEATED_EDIT_MS = 1000;
+
+/**
+ * Edits of a masked text all look the same, so their number would tell its length. One a second still
+ * shows that someone is typing.
+ */
+export function createRepeatFinder() {
+	let kept = new WeakMap<Node, { text: string; at: number }>();
+	return {
+		repeats(node: Node, text: string) {
+			const last = kept.get(node);
+			const at = Date.now();
+			if (last?.text === text && at - last.at < REPEATED_EDIT_MS) {
+				return true;
+			}
+			kept.set(node, { text, at });
+			return false;
+		},
+		forget(node: Node) {
+			kept.delete(node);
+		},
+		/** The first edit after a click can be the page's answer to it. */
+		reset() {
+			kept = new WeakMap();
+		},
+	};
+}
+
 /** Text in an editable area, where the page's own text and typed text can't be told apart. */
 export function maskEditable(text: string): string {
 	return text.trim() ? FIELD_MASK : text;

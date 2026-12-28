@@ -466,7 +466,7 @@ test("masked quantities stay visible on number inputs and clearing restores the 
 	expect(steps).toEqual(["********", "********", "********", "*** ****"]);
 });
 
-test("masked typing arrives before blur and stop drains each change once", async ({
+test("masked typing arrives before blur and stop drains the last change once", async ({
 	page,
 }) => {
 	await loadApp(page);
@@ -484,7 +484,7 @@ test("masked typing arrives before blur and stop drains each change once", async
 				event.type === 3 && event.data.source === 5 ? [event.data.text] : []
 			)
 		)
-	).toEqual(["********", "********", "********", "********"]);
+	).toEqual(["********"]);
 	const events = await page.evaluate(() => {
 		const status = document.querySelector("p");
 		if (!status) {
@@ -503,7 +503,7 @@ test("masked typing arrives before blur and stop drains each change once", async
 				? [event.data.text]
 				: []
 		)
-	).toEqual(["********", "********", "********", "********"]);
+	).toEqual(["********"]);
 	expect(JSON.stringify(events)).toContain("Edited");
 	expect(JSON.stringify(events)).not.toMatch(/road|After stop/);
 });
@@ -1800,20 +1800,13 @@ for (const mode of [true, "change"] as const) {
 			e.type === 3 && e.data.source === 5 ? [e.data.text] : []
 		);
 		expect({ beforeBlur, edits, raw }).toEqual({
-			beforeBlur: mode === true ? 3 : 0,
+			beforeBlur: mode === true ? 1 : 0,
 			edits: [
-				...(mode === true
-					? [
-							["code", true],
-							["code", true],
-						]
-					: []),
 				["code", true],
 				["code", false],
-				...(mode === true ? [["message", true]] : []),
 				["message", true],
 			],
-			raw: Array.from({ length: mode === true ? 6 : 3 }, () => "********"),
+			raw: ["********", "********", "********"],
 		});
 	});
 }
@@ -7367,70 +7360,81 @@ test("a focused field reused across orders keeps each edit and its notice", asyn
 	).toMatchObject([{ context: "west", label: "saved", role: "status" }]);
 });
 
-test("what a visitor types leaves the same recording whatever its length", async ({
-	page,
-}) => {
-	async function recordTyping(card: string, note: string, tag: string) {
-		await loadApp(page);
-		await page.evaluate(() => {
-			document.body.innerHTML = `<input id="card"><input id="cvc" type="password">
-				<textarea id="note"></textarea><div id="editor" contenteditable><p>x</p></div><promo-code value="x"></promo-code>`;
-			const cardField = document.querySelector("#card");
-			// React keeps the attribute in step with what is typed.
-			cardField?.addEventListener("input", () => {
-				if (cardField instanceof HTMLInputElement) {
-					cardField.setAttribute("value", cardField.value);
+for (const recordInputs of [true, "change"] as const) {
+	test(`what a visitor types leaves the same recording whatever its length with recordInputs=${recordInputs}`, async ({
+		page,
+	}) => {
+		async function recordTyping(card: string, note: string, tag: string) {
+			await loadApp(page);
+			await page.evaluate(async (mode) => {
+				document.body.innerHTML = `<style>input, textarea { width: 40px; height: 20px }</style>
+					<input id="card"><input id="cvc" type="password"><textarea id="note"></textarea>
+					<div id="editor" contenteditable><p>x</p></div><promo-code value="x"></promo-code>
+					<iframe srcdoc="<p>x</p>"></iframe>`;
+				// React keeps a field's attribute or text in step with what is typed.
+				document.addEventListener("input", ({ target }) => {
+					if (
+						target instanceof HTMLInputElement ||
+						target instanceof HTMLTextAreaElement
+					) {
+						target.defaultValue = target.value;
+					}
+				});
+				const frame = document.querySelector("iframe");
+				await new Promise((resolve) =>
+					frame?.addEventListener("load", resolve, { once: true })
+				);
+				if (frame?.contentDocument) {
+					frame.contentDocument.designMode = "on";
 				}
-			});
-			window.checkoutEvents = [];
-			window.checkoutRecorder = window.replayApp.record({
-				maskText: false,
-				recordPointer: false,
-				recordScroll: false,
-				emit: (event) => window.checkoutEvents.push(event),
-			});
-		});
-		await page.locator("#card").fill(card);
-		await page.locator("#cvc").fill(card);
-		await page.locator("#note").fill(note);
-		await page.evaluate(
-			([text, code]) => {
-				const editor = document.querySelector("#editor p")?.firstChild;
-				if (!editor) {
-					throw new Error("Missing editor");
-				}
-				editor.nodeValue = text ?? "";
-				document.querySelector("promo-code")?.setAttribute("value", code ?? "");
-				getSelection()?.setBaseAndExtent(editor, 0, editor, text?.length ?? 0);
-			},
-			[note, tag]
-		);
-		await page.evaluate(
-			() => new Promise((resolve) => requestAnimationFrame(resolve))
-		);
-		return page.evaluate(() => {
-			window.checkoutRecorder.snapshot();
-			window.checkoutRecorder.stop();
-			// A browser can report one selection twice.
-			return [
-				...new Set(
-					window.checkoutEvents.map(({ type, data }) =>
-						JSON.stringify({ type, data })
+				window.checkoutEvents = [];
+				window.checkoutRecorder = window.replayApp.record({
+					maskText: false,
+					recordIframes: true,
+					recordInputs: mode,
+					recordPointer: false,
+					emit: (event) => window.checkoutEvents.push(event),
+				});
+			}, recordInputs);
+			const editable = page.frameLocator("iframe").locator("p");
+			for (const [field, text] of [
+				[page.locator("#card"), card],
+				[page.locator("#cvc"), card],
+				[page.locator("#note"), note],
+				[page.locator("#editor p"), note],
+				[editable, note],
+			] as const) {
+				await field.click();
+				await page.keyboard.type(text);
+			}
+			await page.evaluate((code) => {
+				document.querySelector("promo-code")?.setAttribute("value", code);
+			}, tag);
+			await page.evaluate(
+				() =>
+					new Promise((resolve) =>
+						requestAnimationFrame(() => requestAnimationFrame(resolve))
 					)
-				),
-			];
-		});
-	}
-	const short = await recordTyping("42", "hi", "A1");
-	const long = await recordTyping(
-		"4242424242424242",
-		"leave it by the door",
-		"SPRING25"
-	);
-	expect(long).toEqual(short);
-	expect(long.join()).toContain("********");
-	expect(long.join()).not.toMatch(/4242|door|SPRING/);
-});
+			);
+			return page.evaluate(() => {
+				window.checkoutRecorder.snapshot();
+				window.checkoutRecorder.stop();
+				return window.checkoutEvents.map(({ type, data }) =>
+					JSON.stringify({ type, data })
+				);
+			});
+		}
+		const short = await recordTyping("42", "hi", "A1");
+		const long = await recordTyping(
+			"4242424242424242",
+			"leave it by the door",
+			"SPRING25"
+		);
+		expect(long).toEqual(short);
+		expect(long.join()).toContain("********");
+		expect(long.join()).not.toMatch(/4242|door|SPRING/);
+	});
+}
 
 test("playback shows a field as empty when the browser says so without its value", async ({
 	page,
@@ -7484,26 +7488,49 @@ test("playback shows a field as empty when the browser says so without its value
 	});
 });
 
-test("typing in an editable area still counts as activity", async ({
+test("typing shows as activity once a second, and a click's answer always shows", async ({
 	page,
 }) => {
 	await loadApp(page);
 	await page.evaluate(() => {
-		document.body.innerHTML = "<div contenteditable><p>Draft</p></div>";
+		document.body.innerHTML =
+			"<div contenteditable><p>Draft</p></div><button>Rewrite</button><input type=checkbox>";
+		document.querySelector("button")?.addEventListener("click", () => {
+			const text = document.querySelector("p")?.firstChild;
+			if (text) {
+				text.nodeValue = "Rewritten";
+			}
+		});
 		window.checkoutEvents = [];
 		window.checkoutRecorder = window.replayApp.record({
 			emit: (event) => window.checkoutEvents.push(event),
 		});
 	});
+	const recorded = () =>
+		page.evaluate(() =>
+			window.checkoutEvents.flatMap((event): (boolean | string | null)[] => {
+				if (event.type !== 3) {
+					return [];
+				}
+				return event.data.source === 0
+					? event.data.texts.map(({ value }) => value)
+					: event.data.source === 5
+						? [event.data.isChecked]
+						: [];
+			})
+		);
+	const mask = "********";
 	await page.locator("p").click();
 	await page.keyboard.type("abc");
-	const texts = await page.evaluate(() => {
-		window.checkoutRecorder.stop();
-		return window.checkoutEvents.flatMap((event) =>
-			event.type === 3 && event.data.source === 0
-				? event.data.texts.map(({ value }) => value)
-				: []
-		);
-	});
-	expect(texts).toEqual(["********", "********", "********"]);
+	expect(await recorded()).toEqual([mask]);
+	await page.waitForTimeout(1000);
+	await page.keyboard.type("def");
+	expect(await recorded()).toEqual([mask, mask]);
+	await page.getByRole("button").click();
+	expect(await recorded()).toEqual([mask, mask, mask]);
+	for (let press = 0; press < 3; press++) {
+		await page.getByRole("checkbox").click();
+	}
+	expect(await recorded()).toEqual([mask, mask, mask, true, false, true]);
+	await page.evaluate(() => window.checkoutRecorder.stop());
 });

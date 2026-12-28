@@ -1,10 +1,9 @@
 import type { Movement } from "./actions";
 import type { ActionTarget } from "./timeline";
 import {
-	EDITABLE,
 	type Field,
-	hasAncestor,
 	incrementalEvent,
+	inEditable,
 	isElement,
 	isField,
 	isNode,
@@ -52,7 +51,13 @@ import {
 	scrollInterval,
 	type SelectionRange,
 } from "./events";
-import { markEdited, maskEditable, maskField } from "./privacy";
+import {
+	createRepeatFinder,
+	isTypedField,
+	markEdited,
+	maskEditable,
+	maskField,
+} from "./privacy";
 
 function sampleChanges(
 	interval: number,
@@ -142,12 +147,23 @@ function observeInputs(
 ) {
 	const { signal } = options;
 	const lastInput = new WeakMap<Element, InputData>();
+	const edits = createRepeatFinder();
 	let pending: { field: Element; data: InputData } | undefined;
 	let typing: Event | undefined;
 	let fallback: number | undefined;
 
 	function publish(field: Element, data: InputData, typed = false) {
 		const last = lastInput.get(field);
+		if (!typed) {
+			edits.forget(field);
+		} else if (
+			edits.repeats(
+				field,
+				[data.text, data.isChecked, data.userTriggered].join()
+			)
+		) {
+			return;
+		}
 		if (
 			!typed &&
 			last?.id === data.id &&
@@ -246,6 +262,7 @@ function observeInputs(
 			const field = event.composedPath()[0];
 			if (isField(field)) {
 				lastInput.delete(field);
+				edits.forget(field);
 			}
 		},
 		options
@@ -554,7 +571,7 @@ function observeSelection({ view, options, idFor, send }: Capture) {
 		}
 		// A cursor's position in typed text would tell its length, so it moves to an end of the mask.
 		const offsetIn = (node: Node, offset: number) =>
-			offset && node.nodeType === 3 && hasAncestor(node, EDITABLE)
+			offset && node.nodeType === 3 && inEditable(node)
 				? maskEditable(node.nodeValue ?? "").length
 				: offset;
 		const ranges: SelectionRange[] = [];
@@ -680,7 +697,8 @@ export function observeActivity(
 			"scroll",
 			(event) => {
 				const target = event.target;
-				if (!isNode(target)) {
+				// A field scrolls as far as what is typed in it is long.
+				if (!isNode(target) || (isElement(target) && isTypedField(target))) {
 					return;
 				}
 				const id = idFor(target, "flush");

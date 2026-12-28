@@ -3,7 +3,9 @@
 ## 1.1.3
 
 - Stop reading what fields hold. Every filled field now records the same eight-character mask, so a recording no longer shows how long a password or card number is. Emptied fields without a placeholder or `required` keep showing the mask.
-- Record text in editable areas, and the `value` attribute of custom elements, with the same mask. Selections there no longer show how much was typed.
+- Record text in editable areas, and the `value` attribute of custom elements, with the same mask. Selections there no longer show how much was typed. This now includes documents in `designMode`, whose text was recorded as written with `maskText: false`.
+- Record repeated edits of a field or editable text at most once a second, because their number gave the length. The first edit after a click is always kept.
+- Leave out how far fields scroll, which also gave the length, and the text inside a `textarea`, whose value is what playback shows.
 - Existing recordings and the file format are unchanged.
 
 ## 1.1.2
