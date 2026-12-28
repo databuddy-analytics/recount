@@ -7367,10 +7367,11 @@ for (const recordInputs of [true, "change"] as const) {
 		async function recordTyping(card: string, note: string, tag: string) {
 			await loadApp(page);
 			await page.evaluate(async (mode) => {
-				document.body.innerHTML = `<style>input, textarea, #editor, iframe { width: 40px; height: 20px; overflow: auto }</style>
+				document.body.innerHTML = `<style>input, textarea, #editor, #rewritten, iframe { width: 40px; height: 20px; overflow: auto }</style>
 					<input id="card"><input id="cvc" type="password"><textarea id="note"></textarea>
 					<div id="editor" contenteditable><p>x</p></div><promo-code value="x"></promo-code>
-					<iframe srcdoc="<p>x</p>"></iframe>`;
+					<div id="rewritten" contenteditable>x</div>
+					<iframe srcdoc="<p>x</p>"></iframe><iframe id="filled" srcdoc="<body contenteditable>x"></iframe>`;
 				// React keeps a field's attribute or text in step with what is typed.
 				document.addEventListener("input", ({ target }) => {
 					if (
@@ -7378,11 +7379,20 @@ for (const recordInputs of [true, "change"] as const) {
 						target instanceof HTMLTextAreaElement
 					) {
 						target.defaultValue = target.value;
+					} else if (target instanceof Element && target.id === "rewritten") {
+						target.textContent = `${target.textContent}`;
+						getSelection()?.selectAllChildren(target);
+						getSelection()?.collapseToEnd();
 					}
 				});
-				const frame = document.querySelector("iframe");
-				await new Promise((resolve) =>
-					frame?.addEventListener("load", resolve, { once: true })
+				const [frame, ...others] = document.querySelectorAll("iframe");
+				await Promise.all(
+					[frame, ...others].map(
+						(each) =>
+							new Promise((resolve) =>
+								each?.addEventListener("load", resolve, { once: true })
+							)
+					)
 				);
 				if (frame?.contentDocument) {
 					frame.contentDocument.designMode = "on";
@@ -7396,13 +7406,16 @@ for (const recordInputs of [true, "change"] as const) {
 					emit: (event) => window.checkoutEvents.push(event),
 				});
 			}, recordInputs);
-			const editable = page.frameLocator("iframe").locator("p");
+			const editable = page.frameLocator("iframe >> nth=0").locator("p");
+			const filled = page.frameLocator("#filled").locator("body");
 			for (const [field, text] of [
 				[page.locator("#card"), card],
 				[page.locator("#cvc"), card],
 				[page.locator("#note"), note],
 				[page.locator("#editor p"), note],
+				[page.locator("#rewritten"), note],
 				[editable, note],
+				[filled, note],
 			] as const) {
 				await field.click();
 				await page.keyboard.type(text);
