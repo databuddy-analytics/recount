@@ -7367,7 +7367,7 @@ for (const recordInputs of [true, "change"] as const) {
 		async function recordTyping(card: string, note: string, tag: string) {
 			await loadApp(page);
 			await page.evaluate(async (mode) => {
-				document.body.innerHTML = `<style>input, textarea { width: 40px; height: 20px }</style>
+				document.body.innerHTML = `<style>input, textarea, #editor, iframe { width: 40px; height: 20px; overflow: auto }</style>
 					<input id="card"><input id="cvc" type="password"><textarea id="note"></textarea>
 					<div id="editor" contenteditable><p>x</p></div><promo-code value="x"></promo-code>
 					<iframe srcdoc="<p>x</p>"></iframe>`;

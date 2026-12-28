@@ -53,7 +53,7 @@ import {
 } from "./events";
 import {
 	createRepeatFinder,
-	isTypedField,
+	hidesScroll,
 	markEdited,
 	maskEditable,
 	maskField,
@@ -697,8 +697,7 @@ export function observeActivity(
 			"scroll",
 			(event) => {
 				const target = event.target;
-				// A field scrolls as far as what is typed in it is long.
-				if (!isNode(target) || (isElement(target) && isTypedField(target))) {
+				if (!isNode(target) || hidesScroll(target)) {
 					return;
 				}
 				const id = idFor(target, "flush");

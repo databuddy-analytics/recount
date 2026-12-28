@@ -13,7 +13,7 @@ import type {
 	SerializedNode,
 	StyleChange,
 } from "./events";
-import { isTag, localName } from "./observers";
+import { inEditable, isTag, localName } from "./observers";
 
 export type MaskPath = (pathname: string) => string;
 
@@ -166,6 +166,11 @@ export function isTypedField(
 		isTag(node, "textarea") ||
 		(isTag(node, "input") && !UNTYPED_INPUTS.has(node.type))
 	);
+}
+
+/** A field or an editor scrolls as far as what is typed in it is long. */
+export function hidesScroll(node: Node) {
+	return isTypedField(node) || inEditable(node);
 }
 
 export function markEdited(field: Element, changed = true) {

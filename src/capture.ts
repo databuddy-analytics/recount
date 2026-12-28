@@ -48,6 +48,7 @@ import {
 	cleanRecorderEvent,
 	cleanStyleUrls,
 	createRepeatFinder,
+	hidesScroll,
 	ignoredAttribute,
 	isNumericDisplay,
 	isTypedField,
@@ -416,7 +417,7 @@ function observeDocument(
 				return;
 			}
 			const { x, y } = scrollPosition(node);
-			if ((x || y) && idFor(node) === id) {
+			if ((x || y) && idFor(node) === id && !hidesScroll(node)) {
 				emit(incrementalEvent({ source: SOURCE_SCROLL, id, x, y }));
 				initialScrolls.set(id, { x, y });
 			}
@@ -691,13 +692,15 @@ function observeDocument(
 				layout.observe(document.documentElement);
 			}
 			pendingScrolls.set(id, node);
-		} else if (!typedField) {
+		} else {
 			const { x, y } = scrollPosition(node);
-			if (x) {
-				attrs.rr_scrollLeft = x;
-			}
-			if (y) {
-				attrs.rr_scrollTop = y;
+			if ((x || y) && !hidesScroll(node)) {
+				if (x) {
+					attrs.rr_scrollLeft = x;
+				}
+				if (y) {
+					attrs.rr_scrollTop = y;
+				}
 			}
 		}
 		// Its value shows instead, and frameworks rewrite the text inside on every key.
