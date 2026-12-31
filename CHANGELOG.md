@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.6
+
+- Add `deferAttributes`, which lets an application put off recording an element whose attributes change many times a second, and `recorder.flushAttributes()`, which records what waits. Recount doesn't read a waiting element, so an animation costs far less while it runs. Changes that show or hide content, or that block or mask it, are never put off.
+
 ## 1.1.5
 
 - Record at most one edit a second in an editable area whose page rewrites the text on every key, as in any other.

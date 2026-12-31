@@ -330,6 +330,8 @@ Recount never reads what a field holds. It asks the browser whether the field is
 
 Call `recorder.snapshot()` when resuming capture. Returning `false` from `beforeSnapshot` skips a manual snapshot. A change to blocking or masking requires a new snapshot. If the hook declines that snapshot, Recount stops recording and calls `onError` if provided. Start a new recorder to resume.
 
+An animation can change an element's attributes on every frame. Return `true` from `deferAttributes(id)` to put off recording an element's changes. Recount doesn't read a waiting element, and records its changes as one when `deferAttributes` next returns `false`, or when you call `recorder.flushAttributes()`. Changes to blocking, masking, `hidden` and `open` never wait.
+
 For long sessions, flush batches outside input handlers and handle delivery and retries in your application.
 
 - `recordDOM` skips interaction listeners, field state, frame documents and dynamic stylesheet hooks.

@@ -2413,6 +2413,133 @@ test("identical attributes cost no events and removing an inline style removes i
 	});
 });
 
+test("deferred attributes are not read until their turn, then record one merged change", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const box = document.querySelector("p");
+		if (!box) {
+			throw new Error("Missing checkout");
+		}
+		box.setAttribute("style", "color: red; width: 1px");
+		const reads: string[] = [];
+		const read = Element.prototype.getAttribute;
+		Element.prototype.getAttribute = function (name: string) {
+			if (this === box) {
+				reads.push(name);
+			}
+			return read.call(this, name);
+		};
+		let defer = true;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (event) => events.push(event),
+			deferAttributes: () => defer,
+		});
+		reads.length = 0;
+		const patches = () =>
+			events.flatMap((event) =>
+				event.type === 3 && event.data.source === 0
+					? event.data.attributes.map(({ attributes }) => attributes)
+					: []
+			);
+		for (let frame = 0; frame < 5; frame++) {
+			box.style.width = `${frame}0px`;
+			box.style.removeProperty("color");
+			box.setAttribute("data-frame", String(frame));
+			await Promise.resolve();
+		}
+		const whileDeferred = { patches: patches().length, reads: reads.length };
+		recorder.flushAttributes(false);
+		const askedAgain = patches().length;
+		box.hidden = true;
+		await Promise.resolve();
+		const prompt = patches();
+		defer = false;
+		recorder.flushAttributes(false);
+		const merged = patches().at(-1);
+		defer = true;
+		box.style.width = "7px";
+		await Promise.resolve();
+		recorder.stop();
+		Element.prototype.getAttribute = read;
+		return {
+			askedAgain,
+			last: patches().at(-1),
+			merged,
+			prompt,
+			whileDeferred,
+		};
+	});
+	expect(result).toEqual({
+		askedAgain: 0,
+		last: { style: { width: "7px" } },
+		merged: { "data-frame": "*", style: { color: false, width: "40px" } },
+		prompt: [{ hidden: "" }],
+		whileDeferred: { patches: 0, reads: 0 },
+	});
+});
+
+test("an element moved while its attributes wait forgets the look they started from", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const last = await page.evaluate(async () => {
+		const box = document.querySelector("p");
+		if (!box) {
+			throw new Error("Missing checkout");
+		}
+		let defer = true;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (event) => events.push(event),
+			deferAttributes: () => defer,
+		});
+		box.style.transform = "translateX(9px)";
+		await Promise.resolve();
+		document.body.append(box);
+		await Promise.resolve();
+		defer = false;
+		box.style.removeProperty("transform");
+		await Promise.resolve();
+		recorder.stop();
+		const event = events.at(-1);
+		return event?.type === 3 && event.data.source === 0
+			? event.data.attributes[0]?.attributes
+			: undefined;
+	});
+	expect(last).toEqual({ style: { transform: false } });
+});
+
+test("an element that turns private while its attributes wait takes a new snapshot at once", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const box = document.querySelector("p");
+		if (!box) {
+			throw new Error("Missing checkout");
+		}
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (event) => events.push(event),
+			deferAttributes: () => true,
+		});
+		box.setAttribute("id", "before-private");
+		await Promise.resolve();
+		box.className = "rr-block";
+		box.setAttribute("id", "secret-id");
+		await Promise.resolve();
+		recorder.stop();
+		return {
+			snapshots: events.filter(({ type }) => type === 2).length,
+			leaked: JSON.stringify(events).includes("secret-id"),
+		};
+	});
+	expect(result).toEqual({ leaked: false, snapshots: 2 });
+});
+
 test("an interaction can trigger a privacy snapshot without being lost or revealing a blocked target", async ({
 	page,
 }) => {

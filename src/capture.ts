@@ -127,6 +127,33 @@ function boundaryChanged(
 	}
 }
 
+const PROMPT_ATTRIBUTES = new Set([
+	"aria-hidden",
+	"aria-invalid",
+	"checked",
+	"contenteditable",
+	"hidden",
+	"open",
+	"popover",
+	"role",
+	"type",
+	"value",
+]);
+
+function mayWait(target: Element, name: string, old: string | null) {
+	return !(
+		PROMPT_ATTRIBUTES.has(name) ||
+		name.startsWith("data-replay-") ||
+		(name === "class" &&
+			boundaryChanged(
+				target,
+				name,
+				old,
+				Element.prototype.getAttribute.call(target, name)
+			))
+	);
+}
+
 function matchesState(node: Element, state: string) {
 	return (
 		CSS.supports(`selector(${state})`) &&
@@ -234,7 +261,7 @@ export function startRecording(
 ): Recorder {
 	let current: AbortController | undefined;
 	let stopped = false;
-	let drain: ((mode?: "snapshot" | "privacy") => void) | undefined;
+	let drain: ReturnType<typeof observeDocument>;
 	const { signal } = config;
 	const active = recordingGuard(config, () => stopped, fail);
 	function disconnect() {
@@ -306,7 +333,17 @@ export function startRecording(
 		onAbort(signal, disconnect);
 		snapshot();
 	}
-	return { stop, snapshot };
+	return {
+		stop,
+		snapshot,
+		flushAttributes(all = true) {
+			try {
+				drain?.(all ? "attributes" : "due attributes");
+			} catch (error) {
+				fail(error);
+			}
+		},
+	};
 }
 
 function observeDocument(
@@ -316,7 +353,9 @@ function observeDocument(
 	active: () => boolean,
 	refresh: () => void,
 	fail: (error: unknown) => void
-) {
+):
+	| ((mode?: "snapshot" | "privacy" | "attributes" | "due attributes") => void)
+	| undefined {
 	const pendingScrolls = new Map<number, Element>();
 	const initialScrolls = new Map<number, { x: number; y: number }>();
 	const layout =
@@ -388,6 +427,8 @@ function observeDocument(
 	const elementMethods = Element.prototype;
 	const typedTexts = createRepeatFinder();
 	const sentValues = new WeakMap<Element, string>();
+	/** What each attribute that waits last looked like in the recording. */
+	const deferred = new Map<Element, Record<string, string | null>>();
 
 	const roots = new Map<Root, WatchedRoot>();
 	function forDocument(doc: Document, visit: (state: WatchedRoot) => void) {
@@ -545,6 +586,10 @@ function observeDocument(
 		const type = node.nodeType;
 		if (type === 3) {
 			return textNode(node, policy, ids, node.parentElement?.localName);
+		}
+		if (type === 1) {
+			// It is written as it looks now, so an older look must not be compared with it later.
+			deferred.delete(node as Element);
 		}
 		if (type === 10) {
 			return {
@@ -787,7 +832,8 @@ function observeDocument(
 	function recordMutations(
 		records: MutationRecord[],
 		doc: Document,
-		replacing = false
+		replacing = false,
+		release?: "all" | "due"
 	) {
 		const ids = documents.get(doc);
 		if (!ids || signal.aborted || !active()) {
@@ -876,6 +922,42 @@ function observeDocument(
 				}
 			}
 		});
+		if (release) {
+			for (const [target, attributes] of deferred) {
+				if (idsFor(target) === ids) {
+					deferred.delete(target);
+					changed.set(target, attributes);
+				}
+			}
+		}
+		function deferChanges(
+			target: Element,
+			id: number,
+			attributes: Record<string, string | null>
+		) {
+			const waiting = deferred.get(target);
+			const names = Object.keys(attributes).filter((name) =>
+				mayWait(target, name, attributes[name] ?? null)
+			);
+			if (
+				names.length > 0 &&
+				release !== "all" &&
+				config.deferAttributes?.(id)
+			) {
+				const kept: Record<string, string | null> =
+					waiting ?? Object.create(ATTRIBUTE_PROTOTYPE);
+				for (const name of names) {
+					if (!(name in kept)) {
+						kept[name] = attributes[name] ?? null;
+					}
+					Reflect.deleteProperty(attributes, name);
+				}
+				deferred.set(target, kept);
+			} else if (waiting && names.length > 0) {
+				Object.assign(attributes, waiting);
+				deferred.delete(target);
+			}
+		}
 		function inChangedSubtree(node: Node | null, labels?: Set<Node>) {
 			if (!adds.size && !labels) {
 				return false;
@@ -895,6 +977,9 @@ function observeDocument(
 			const id = ids.get(target);
 			if (!id || needsSnapshot) {
 				return;
+			}
+			if (config.deferAttributes) {
+				deferChanges(target, id, attributes);
 			}
 			const added = inChangedSubtree(target);
 			const tag = localName(target);
@@ -1336,7 +1421,18 @@ function observeDocument(
 		config.emit(event);
 	}
 	startup = undefined;
-	return (mode?: "snapshot" | "privacy") => {
+	const releaseDeferred = (release: "all" | "due") => {
+		for (const doc of new Set(
+			[...deferred.keys()].map((node) => node.ownerDocument)
+		)) {
+			recordMutations([], doc, false, release);
+		}
+	};
+	return (mode) => {
+		if (mode === "attributes" || mode === "due attributes") {
+			releaseDeferred(mode === "attributes" ? "all" : "due");
+			return;
+		}
 		for (const [root, { observer, interactions }] of roots) {
 			if (mode !== "privacy") {
 				const records = observer.takeRecords();
@@ -1353,6 +1449,7 @@ function observeDocument(
 		if (mode) {
 			return;
 		}
+		releaseDeferred("all");
 		flushScrolls();
 		for (const root of roots.keys()) {
 			if (!isShadowRoot(root)) {
