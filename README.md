@@ -1,5 +1,7 @@
 # Recount
 
+[![npm](https://img.shields.io/npm/v/@databuddy/replay)](https://www.npmjs.com/package/@databuddy/replay) [![CI](https://github.com/databuddy-analytics/recount/actions/workflows/ci.yml/badge.svg)](https://github.com/databuddy-analytics/recount/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Record browser sessions for [visual playback](#visual-replay) or [a timeline an agent can read](#headless-capture). Recount has no runtime dependencies. You control collection, storage and delivery.
 
 ```sh
