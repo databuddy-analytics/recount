@@ -3564,14 +3564,15 @@ test("every way a stylesheet can name a hidden value keeps its look, and none of
 		document.body.insertAdjacentHTML(
 			"beforeend",
 			`<p id="quote" data-tip='say "hi"'>1</p><p id="case" data-mode="NIGHT">2</p><p id="part-case" data-view="GRID-secret">3</p>
-			<p id="exact" data-tongue="en">4</p><p id="region" data-tongue="en-secret">5</p><plan-card id="card" tier="gold-secret">6</plan-card>`
+			<p id="exact" data-tongue="en">4</p><p id="escaped" data-note='a "b"'>7</p><p id="both" data-look="TILE-secret">8</p><p id="region" data-tongue="en-secret">5</p><plan-card id="card" tier="gold-secret">6</plan-card>`
 		);
 		const events: ReplayEvent[] = [];
 		const recorder = window.replayApp.record({
 			emit: (event) => events.push(event),
 		});
 		const style = document.createElement("style");
-		style.textContent = `[data-tip='say "hi"'],[data-mode="night" i],[data-view^="grid-" i],[data-tongue|=en],plan-card[tier^="gold-"]{color:rgb(1,2,3)}`;
+		style.textContent = `[data-tip='say "hi"'],[data-mode="night" i],[data-view^="grid-" i],[data-tongue|=en],[data-note="a \\"\\62\\""],[data-look^="tile" i],plan-card[tier^="gold-"]{color:rgb(1,2,3)}`;
+		style.textContent += '[data-look^="TILE"]{margin:0}';
 		document.head.append(style);
 		await Promise.resolve();
 		document.querySelector("#quote")?.append(document.createElement("hr"));
@@ -3586,6 +3587,8 @@ test("every way a stylesheet can name a hidden value keeps its look, and none of
 			"case",
 			"part-case",
 			"exact",
+			"escaped",
+			"both",
 			"region",
 			"card",
 		].map((id) => {
@@ -3594,7 +3597,7 @@ test("every way a stylesheet can name a hidden value keeps its look, and none of
 		});
 		return { colors, data: JSON.stringify(events) };
 	});
-	expect(result.colors).toEqual(Array(6).fill("rgb(1, 2, 3)"));
+	expect(result.colors).toEqual(Array(8).fill("rgb(1, 2, 3)"));
 	expect(result.data).toContain('"tagName":"hr"');
 	expect(result.data).not.toMatch(/-secret/);
 });

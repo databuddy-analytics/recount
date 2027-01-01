@@ -1352,7 +1352,8 @@ export function createReplayRenderer(
 		const { element } = state;
 		let time = mediaTime(state, now);
 		// Browsers refuse a speed outside these.
-		const rate = Math.min(16, Math.max(0.0625, state.rate * speed));
+		const rate =
+			state.rate && Math.min(16, Math.max(0.0625, state.rate * speed));
 		if (element.playbackRate !== rate) {
 			element.playbackRate = rate;
 		}

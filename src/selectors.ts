@@ -2,7 +2,7 @@ import { maskText } from "./privacy";
 
 /** `[data-view="grid"]` and its relatives. CSS text is public, so the values it names are too. */
 const ATTRIBUTE_SELECTOR =
-	/\[\s*(?:[\w-]*\|)?([a-z_][\w:-]*)\s*([~|^$*]?)=\s*(?:"([^"\\\n]*)"|'([^'\\\n]*)'|([\w-]+))\s*([is]?)\s*\]/gi;
+	/\[\s*(?:[\w-]*\|)?([a-z_][\w:-]*)\s*([~|^$*]?)=\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|([\w-]+))\s*([is]?)\s*\]/gi;
 const WHITESPACE = /\s/;
 
 interface Named {
@@ -11,6 +11,19 @@ interface Named {
 }
 
 export type StyledValues = ReturnType<typeof createStyledValues>;
+
+/** The text a CSS string stands for. */
+function unescapeCss(text: string) {
+	return text.replace(
+		/\\(?:([\da-f]{1,6})\s?|(.))/gi,
+		(_, code?: string, character = "") => {
+			const point = code ? Number.parseInt(code, 16) : 0;
+			return code && point <= 0x10_ff_ff
+				? String.fromCodePoint(point)
+				: character;
+		}
+	);
+}
 
 /** CSS ignores the case of A to Z only. */
 function lower(text: string) {
@@ -81,7 +94,7 @@ export function createStyledValues(canHide: (name: string) => boolean) {
 			}
 			for (const match of css.matchAll(ATTRIBUTE_SELECTOR)) {
 				const [, attribute = "", operator = ""] = match;
-				const value = match[3] ?? match[4] ?? match[5] ?? "";
+				const value = unescapeCss(match[3] ?? match[4] ?? match[5] ?? "");
 				const name = attribute.toLowerCase();
 				if (!value || !canHide(name)) {
 					continue;
@@ -119,7 +132,10 @@ export function createStyledValues(canHide: (name: string) => boolean) {
 						anyCase ? lower(part) : part
 					);
 					if (at >= 0) {
-						shown = shown.slice(0, at) + part + shown.slice(at + part.length);
+						shown =
+							shown.slice(0, at) +
+							value.slice(at, at + part.length) +
+							shown.slice(at + part.length);
 					}
 				}
 			}
