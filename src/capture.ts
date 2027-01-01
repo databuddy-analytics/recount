@@ -253,25 +253,35 @@ export function isImportRule(rule: CSSRule | undefined): rule is CSSImportRule {
 	return !!rule && "styleSheet" in rule;
 }
 
+function isImportText(css: string) {
+	return css.startsWith("@import");
+}
+
 function importedRules(
 	rule: CSSImportRule,
 	maskPath?: MaskPath,
 	base?: string
 ) {
 	const { styleSheet, media, supportsText, layerName } = rule;
-	const text = styleSheet && sheetText(styleSheet, maskPath);
+	const inner = styleSheet && rules(styleSheet, maskPath);
 	const query = cleanStyleUrls(media.mediaText || "all", maskPath, base);
-	if (styleSheet && text === undefined) {
+	if (styleSheet && !inner) {
 		// Another site's stylesheet can't be read, so the player may load it itself.
 		const layer = layerName == null ? "" : ` layer(${layerName})`;
 		const supports = supportsText ? ` supports(${supportsText})` : "";
-		return cleanStyleUrls(
-			`@import url(${JSON.stringify(rule.href)})${layer.replace("()", "")}${supports} ${query};`,
-			maskPath,
-			base
-		);
+		return [
+			cleanStyleUrls(
+				`@import url(${JSON.stringify(rule.href)})${layer.replace("()", "")}${supports} ${query};`,
+				maskPath,
+				base
+			),
+		];
 	}
-	let css = `@media ${query}{${text ?? ""}}`;
+	const plain = query === "all" && !supportsText && layerName == null;
+	// Browsers ignore an import inside a block.
+	const kept = plain ? (inner?.filter(isImportText) ?? []) : [];
+	const rest = inner?.filter((text) => !kept.includes(text)) ?? [];
+	let css = `@media ${query}{${rest.join("\n")}}`;
 	if (supportsText) {
 		const condition = cleanStyleUrls(supportsText, maskPath, base);
 		css = `@supports (${condition}){${css}}`;
@@ -279,7 +289,7 @@ function importedRules(
 	if (layerName != null) {
 		css = `@layer ${layerName}{${css}}`;
 	}
-	return css;
+	return [...kept, css];
 }
 
 export function rules(
@@ -291,11 +301,15 @@ export function rules(
 		const imports: string[] = [];
 		const others: string[] = [];
 		for (const item of sheet.cssRules) {
-			const css = isImportRule(item)
+			const texts = isImportRule(item)
 				? importedRules(item, maskPath, base)
-				: cleanStyleUrls(item.cssText, maskPath, base);
-			// Browsers ignore an import that comes after other rules.
-			(css.startsWith("@import") ? imports : others).push(css);
+				: [cleanStyleUrls(item.cssText, maskPath, base)];
+			for (const css of texts) {
+				// Browsers ignore an import that comes after other rules, unless those only name layers.
+				const leads =
+					isImportText(css) || (!others.length && /^@layer [^{]*;$/.test(css));
+				(leads ? imports : others).push(css);
+			}
 		}
 		return [...imports, ...others];
 	} catch {
@@ -470,10 +484,10 @@ function observeDocument(
 					config.emit(clean);
 				}
 			}
+			revealStyled();
 		} catch (error) {
 			fail(error);
 		}
-		revealStyled();
 	};
 	const styled = createStyledValues(canHideAttribute);
 	const sentImages = new WeakMap<Element, string>();
@@ -542,8 +556,12 @@ function observeDocument(
 				}
 				const tag = localName(element);
 				const shown: Record<string, string> = {};
+				const waiting = deferred.get(element);
 				for (const key of elementMethods.getAttributeNames.call(element)) {
-					const value = elementMethods.getAttribute.call(element, key) ?? "";
+					const value =
+						(waiting && key in waiting
+							? waiting[key]
+							: elementMethods.getAttribute.call(element, key)) ?? "";
 					const written = hiddenAttribute(key, value, tag);
 					if (
 						written !== undefined &&
@@ -1261,6 +1279,11 @@ function observeDocument(
 			}
 		}
 		if (data.removes.length) {
+			for (const target of deferred.keys()) {
+				if (!nodeProperty(target, "isConnected")) {
+					deferred.delete(target);
+				}
+			}
 			prune();
 		}
 		const inserted = new Set<Node>();
@@ -1642,10 +1665,7 @@ function observeDocument(
 		}
 	};
 	return (mode) => {
-		if (mode === "attributes" || mode === "due attributes") {
-			releaseDeferred(mode === "attributes" ? "all" : "due");
-			return;
-		}
+		const onlyAttributes = mode === "attributes" || mode === "due attributes";
 		for (const [root, { observer, interactions }] of roots) {
 			if (mode !== "privacy") {
 				const records = observer.takeRecords();
@@ -1657,7 +1677,12 @@ function observeDocument(
 					);
 				}
 			}
-			interactions?.drain();
+			if (!onlyAttributes) {
+				interactions?.drain();
+			}
+		}
+		if (onlyAttributes) {
+			releaseDeferred(mode === "attributes" ? "all" : "due");
 		}
 		if (mode) {
 			return;

@@ -128,7 +128,7 @@ const STYLE_ATTRIBUTES = new Set([
 ]);
 const LOCAL_RESOURCE = /^#[a-zA-Z_:][\w.:-]*$/;
 const IMAGE_OPTIMIZER = /\/_(?:next|vercel)\/image\/?$/;
-const COLOR_SCHEME = /^[a-z\s-]*$/i;
+const COLOR_SCHEME = /^\s*(?:(?:normal|light|dark|only)(?:\s+|$))*$/i;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
 const CSS_RESOURCE = /(?:url|image-set)\(|\\[a-z\d-]/i;
@@ -304,10 +304,10 @@ export function hiddenAttribute(
 		return;
 	}
 	if (masksText(key)) {
-		const mask = maskText(value);
-		return key.startsWith("data-")
-			? (styled?.keep(key, value, mask) ?? mask)
-			: mask;
+		return (
+			(key.startsWith("data-") ? styled?.keep(key, value) : undefined) ??
+			maskText(value)
+		);
 	}
 	if (holdsAppState(key, value, tag)) {
 		return styled?.keep(key, value) ?? "";

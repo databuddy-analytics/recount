@@ -387,7 +387,9 @@ To inspect an action, call `player.seek(action.offsetMs)` then `player.getNode(a
 ### Playback limits
 
 - The scriptless iframe blocks remote resources. External images, fonts and styles may be missing. It supports open shadow trees, dialogs, popovers and hover styles. Autocomplete is disabled. Treat recorded content as untrusted.
-- Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking does not reconstruct an animation's exact progress.
+- Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking estimates an animation's progress from when its element appeared or its attributes last changed.
+- A stylesheet the recorder can't read, such as one from another site without CORS, follows the viewer's own light or dark setting when the player loads it.
+- A video moves from the moment it was told to play, and is corrected once the visitor's had loaded enough to move.
 - Safari draws a play or pause button over every video in playback, because the player runs no scripts.
 - Canvases replay empty unless you pass `canvas: recordCanvases()` from `@databuddy/replay/canvas` to `record`. It records small pictures of the unmasked canvases on screen: one a second after the visitor does something, then half as often each time, down to one every 16 seconds. A canvas that holds pictures from another site can't be read. A chart or drawing can show private data, so look at a test recording first.
 - Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.

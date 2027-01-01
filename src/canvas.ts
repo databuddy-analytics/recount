@@ -57,7 +57,11 @@ function onlyColor(context: CanvasRenderingContext2D) {
 /** Ask only about a canvas that has drawn: asking a fresh one would decide what it can draw. */
 function keepsItsPixels(element: HTMLCanvasElement) {
 	try {
-		return element.getContext("2d") !== null;
+		if (element.getContext("2d")) {
+			return true;
+		}
+		const context = element.getContext("webgl2") ?? element.getContext("webgl");
+		return !!context?.getContextAttributes()?.preserveDrawingBuffer;
 	} catch {
 		// A worker draws it.
 		return true;
@@ -72,7 +76,7 @@ export function recordCanvases({
 	quality = 0.5,
 }: CanvasOptions = {}): CanvasRecorder {
 	return ({ find, send, signal }) => {
-		const sent = new WeakMap<HTMLCanvasElement, string>();
+		const sent = new WeakMap<HTMLCanvasElement, { id: number; data: string }>();
 		const unreadable = new WeakSet<HTMLCanvasElement>();
 		let wait = every;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,12 +100,19 @@ export function recordCanvases({
 						const reader = new FileReader();
 						reader.onload = () => {
 							const data = String(reader.result);
-							if (signal.aborted || sent.get(element) === data) {
+							const last = sent.get(element);
+							// A new snapshot, or a move in the page, gives it another id and no picture.
+							const moved = last && last.id !== id;
+							if (signal.aborted || (last?.data === data && !moved)) {
 								return;
 							}
+							const show = (image: string) => {
+								sent.set(element, { id, data: image });
+								send(id, image);
+							};
 							const color =
 								data.length < SMALL ? onlyColor(context) : undefined;
-							if (color === EMPTY && !sent.has(element)) {
+							if (color === EMPTY && !last) {
 								return;
 							}
 							// A WebGL canvas reads as empty or black unless it drew in this very frame, which says nothing about what it shows.
@@ -109,10 +120,12 @@ export function recordCanvases({
 								(color === EMPTY || color === BLACK) &&
 								!keepsItsPixels(element)
 							) {
+								if (moved) {
+									show(last.data);
+								}
 								return;
 							}
-							sent.set(element, data);
-							send(id, data);
+							show(data);
 						};
 						reader.readAsDataURL(blob);
 					},

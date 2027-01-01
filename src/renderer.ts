@@ -111,7 +111,10 @@ export function createReplayRenderer(
 		element: HTMLMediaElement;
 		at: number;
 		time: number;
+		/** How fast the visitor played it. */
+		rate: number;
 	}
+	let speed = 1;
 	const popovers = new Map<Element, boolean>();
 	const playing = new Map<number, PlayingMedia>();
 	const pictures = new WeakMap<HTMLCanvasElement, string>();
@@ -161,9 +164,9 @@ export function createReplayRenderer(
 		return isElement(node) ? node : undefined;
 	}
 
-	function playbackStyles() {
+	function playbackStyles(hold = paused) {
 		let rules = "*{overflow-anchor:none!important}";
-		if (paused) {
+		if (hold) {
 			rules +=
 				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
 		}
@@ -178,10 +181,14 @@ export function createReplayRenderer(
 			return;
 		}
 		paused = value;
-		for (const sheet of playbackSheets.values()) {
-			sheet.replaceSync(playbackStyles());
-		}
+		holdAnimations(value);
 		followAllMedia();
+	}
+
+	function holdAnimations(hold: boolean) {
+		for (const sheet of playbackSheets.values()) {
+			sheet.replaceSync(playbackStyles(hold));
+		}
 	}
 
 	function adoptSheets(
@@ -474,6 +481,8 @@ export function createReplayRenderer(
 					style.setProperty(property, entry);
 				}
 			}
+		} else if (key === "media" && el.localName === "style") {
+			elementMethods.setAttribute.call(el, key, asVisitor(String(value)));
 		} else {
 			elementMethods.setAttribute.call(
 				el,
@@ -652,7 +661,9 @@ export function createReplayRenderer(
 				}</svg>`
 			)}`;
 			const finish = () => {
-				if (pictures.get(canvas) === picture) {
+				if (
+					`${canvas.width} ${canvas.height} ${pictures.get(canvas)}` === key
+				) {
 					const image = `url("${source}")`;
 					drawn.set(canvas, { key, image });
 					show(image);
@@ -785,7 +796,12 @@ export function createReplayRenderer(
 						moveMedia(el, time);
 					}
 					if (attributes.rr_mediaState === "played") {
-						playing.set(data.id, { element: el, at: timestamp, time });
+						playing.set(data.id, {
+							element: el,
+							at: timestamp,
+							time,
+							rate: el.playbackRate,
+						});
 					}
 				}
 				if (tag === "canvas") {
@@ -992,7 +1008,7 @@ export function createReplayRenderer(
 					if (el) {
 						setAttributes(el, attributes);
 						showCanvas(el, attributes.rr_dataURL);
-						if (Object.keys(attributes).some((key) => key !== "style")) {
+						if (Object.entries(attributes).some(startsAnimation)) {
 							restyled.set(el, timestamp);
 						}
 						const mode = attributes.rr_open_mode;
@@ -1085,13 +1101,21 @@ export function createReplayRenderer(
 						change.currentTime ??
 						(previous ? mediaTime(previous, timestamp) : el.currentTime);
 					moveMedia(el, time);
+					if (previous) {
+						el.playbackRate = previous.rate;
+					}
+					trySetMediaControls(el, change.playbackRate, change.volume);
 					if (change.type === MEDIA_PAUSE) {
 						playing.delete(change.id);
 						el.pause();
 					} else if (previous || change.type === MEDIA_PLAY) {
-						playing.set(change.id, { element: el, at: timestamp, time });
+						playing.set(change.id, {
+							element: el,
+							at: timestamp,
+							time,
+							rate: el.playbackRate,
+						});
 					}
-					trySetMediaControls(el, change.playbackRate, change.volume);
 					if (change.loop !== undefined) {
 						el.loop = change.loop;
 					}
@@ -1247,6 +1271,17 @@ export function createReplayRenderer(
 		}
 	}
 
+	/** Styles can name any attribute, but these only tell a reader something or are changed by an animation itself. */
+	function startsAnimation([name, value]: [string, unknown]) {
+		if (name === "style") {
+			// Text is a first style. Later ones list what changed in it.
+			const changed =
+				typeof value === "string" ? value : Object.keys(value ?? {}).join();
+			return changed.includes("animation");
+		}
+		return !/^(?:title|alt|href|src|value|rr_.*)$/.test(name);
+	}
+
 	function startOf(target: Element) {
 		let start = Math.max(pageStart, restyled.get(target) ?? 0);
 		let node: Element | undefined = target;
@@ -1259,6 +1294,7 @@ export function createReplayRenderer(
 
 	/** A seek draws the page at once, so what had faded in by then starts over. Move it on. */
 	function catchUpAnimations(now: number) {
+		const timed = new Map<Animation, Element>();
 		for (const root of roots.values()) {
 			const owner = isDocument(root) ? root : root.ownerDocument;
 			const win = owner.defaultView;
@@ -1270,7 +1306,7 @@ export function createReplayRenderer(
 					effect instanceof win.KeyframeEffect &&
 					effect.target
 				) {
-					animation.currentTime = Math.max(0, now - startOf(effect.target));
+					timed.set(animation, effect.target);
 				} else if (
 					timeline &&
 					timeline !== owner.timeline &&
@@ -1280,6 +1316,22 @@ export function createReplayRenderer(
 					animation.play();
 				}
 			}
+		}
+		if (!timed.size) {
+			return;
+		}
+		// Only without the player's own pause can one the page paused be told apart.
+		if (paused) {
+			holdAnimations(false);
+		}
+		const running = [...timed].filter(
+			([animation]) => animation.playState !== "paused"
+		);
+		if (paused) {
+			holdAnimations(true);
+		}
+		for (const [animation, target] of running) {
+			animation.currentTime = Math.max(0, now - startOf(target));
 		}
 	}
 
@@ -1292,13 +1344,18 @@ export function createReplayRenderer(
 	}
 
 	function mediaTime(state: PlayingMedia, now: number) {
-		return state.time + ((now - state.at) * state.element.playbackRate) / 1000;
+		return state.time + ((now - state.at) * state.rate) / 1000;
 	}
 
 	/** A playing video runs by itself. Moving it on every frame would reload it on every frame. */
 	function followMedia(state: PlayingMedia, now: number) {
 		const { element } = state;
 		let time = mediaTime(state, now);
+		// Browsers refuse a speed outside these.
+		const rate = Math.min(16, Math.max(0.0625, state.rate * speed));
+		if (element.playbackRate !== rate) {
+			element.playbackRate = rate;
+		}
 		if (element.duration > 0) {
 			time = element.loop
 				? time % element.duration
@@ -1427,6 +1484,9 @@ export function createReplayRenderer(
 		paint,
 		catchUpAnimations,
 		setPaused,
+		setSpeed(value: number) {
+			speed = value;
+		},
 		destroy() {
 			clearPageState();
 			frame.remove();

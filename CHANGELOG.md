@@ -2,7 +2,7 @@
 
 ## 1.1.6
 
-- Add `deferAttributes`, which lets an application put off recording an element whose attributes change many times a second, and `recorder.flushAttributes()`, which records what waits. Recount doesn't read a waiting element, so an animation costs far less while it runs. Changes that show or hide content, or that block or mask it, are never put off.
+- Add `deferAttributes`, which lets an application put off recording an element whose attributes change many times a second, and `recorder.flushAttributes()`, which records what waits. Recount doesn't read a waiting element, so an animation costs far less while it runs. Attributes that show or hide content by themselves, such as `hidden` and `open`, and those that block or mask it are never put off.
 - Show a masked attribute value when a stylesheet on the page names it, as `[data-view="grid"]` does, so elements styled that way keep their look. The rest of a value that only partly matches stays masked.
 - Record the picture the browser chose from `srcset`, `sizes` and `<picture>`, and a new one when that choice changes.
 - Recognize `/_next/image/` and `/_vercel/image/` addresses that end in a slash.

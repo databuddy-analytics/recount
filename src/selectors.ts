@@ -1,6 +1,8 @@
+import { maskText } from "./privacy";
+
 /** `[data-view="grid"]` and its relatives. CSS text is public, so the values it names are too. */
 const ATTRIBUTE_SELECTOR =
-	/\[\s*(?:[\w-]*\|)?([a-z_][\w:-]*)\s*([~|^$*]?)=\s*(?:"([^"\\\n]*)"|'([^'\\\n]*)'|([\w-]+))\s*[is]?\s*\]/gi;
+	/\[\s*(?:[\w-]*\|)?([a-z_][\w:-]*)\s*([~|^$*]?)=\s*(?:"([^"\\\n]*)"|'([^'\\\n]*)'|([\w-]+))\s*([is]?)\s*\]/gi;
 const WHITESPACE = /\s/;
 
 interface Named {
@@ -10,6 +12,11 @@ interface Named {
 
 export type StyledValues = ReturnType<typeof createStyledValues>;
 
+/** CSS ignores the case of A to Z only. */
+function lower(text: string) {
+	return text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+}
+
 /** Where a part can sit in a value for its selector to match. */
 function placeOf(operator: string, value: string, part: string) {
 	if (operator === "^") {
@@ -18,8 +25,8 @@ function placeOf(operator: string, value: string, part: string) {
 	if (operator === "$") {
 		return value.endsWith(part) ? value.length - part.length : -1;
 	}
-	if (operator === "|") {
-		return value.startsWith(`${part}-`) ? 0 : -1;
+	if (operator === "=") {
+		return value === part ? 0 : -1;
 	}
 	if (operator === "~") {
 		let at = value.indexOf(part);
@@ -43,6 +50,30 @@ function placeOf(operator: string, value: string, part: string) {
 export function createStyledValues(canHide: (name: string) => boolean) {
 	const names = new Map<string, Named>();
 	let added: string[] = [];
+	function remember(
+		name: string,
+		operator: string,
+		value: string,
+		flag: string
+	) {
+		let named = names.get(name);
+		if (!named) {
+			named = { whole: new Set(), parts: new Map() };
+			names.set(name, named);
+		}
+		const kind = operator + flag;
+		let known = named.whole;
+		if (kind !== "=") {
+			known = named.parts.get(kind) ?? new Set();
+			named.parts.set(kind, known);
+		}
+		if (!known.has(value)) {
+			known.add(value);
+			added.push(
+				`[${CSS.escape(name)}${operator}"${CSS.escape(value)}"${flag && " i"}]`
+			);
+		}
+	}
 	return {
 		learn(css: string) {
 			if (!css.includes("[")) {
@@ -55,26 +86,17 @@ export function createStyledValues(canHide: (name: string) => boolean) {
 				if (!value || !canHide(name)) {
 					continue;
 				}
-				let named = names.get(name);
-				if (!named) {
-					named = { whole: new Set(), parts: new Map() };
-					names.set(name, named);
+				const flag = match[6]?.toLowerCase() === "i" ? "i" : "";
+				if (operator === "|") {
+					remember(name, "=", value, flag);
+					remember(name, "^=", `${value}-`, flag);
+				} else {
+					remember(name, `${operator}=`, value, flag);
 				}
-				const known = operator
-					? (named.parts.get(operator) ?? new Set<string>())
-					: named.whole;
-				if (known.has(value)) {
-					continue;
-				}
-				known.add(value);
-				if (operator) {
-					named.parts.set(operator, known);
-				}
-				added.push(`[${CSS.escape(name)}${operator}="${value}"]`);
 			}
 		},
-		/** The value, or its mask with only the named parts showing. Nothing when no stylesheet names it. */
-		keep(name: string, value: string, mask?: string) {
+		/** The value, or its mask with only the named parts showing. Nothing when no stylesheet names any of it. */
+		keep(name: string, value: string) {
 			const named = names.get(name);
 			if (!named) {
 				return;
@@ -82,19 +104,26 @@ export function createStyledValues(canHide: (name: string) => boolean) {
 			if (named.whole.has(value)) {
 				return value;
 			}
-			if (mask === undefined || mask.length !== value.length) {
+			const mask = maskText(value);
+			if (mask.length !== value.length) {
 				return;
 			}
 			let shown = mask;
-			for (const [operator, parts] of named.parts) {
+			for (const [kind, parts] of named.parts) {
+				const anyCase = kind.endsWith("i");
+				const text = anyCase ? lower(value) : value;
 				for (const part of parts) {
-					const at = placeOf(operator, value, part);
+					const at = placeOf(
+						kind.slice(0, kind.indexOf("=")) || "=",
+						text,
+						anyCase ? lower(part) : part
+					);
 					if (at >= 0) {
 						shown = shown.slice(0, at) + part + shown.slice(at + part.length);
 					}
 				}
 			}
-			return shown;
+			return shown === mask ? undefined : shown;
 		},
 		/** A selector for what was named since the last call. */
 		takeNew() {

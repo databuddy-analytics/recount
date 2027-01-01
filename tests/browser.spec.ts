@@ -1377,10 +1377,14 @@ test("a looping video plays by itself, lands in the right loop after a seek and 
 		window.checkoutPlayer.play(4000);
 		await new Promise((resolve) => setTimeout(resolve, 1200));
 		const running = !video.paused;
+		window.checkoutPlayer.setSpeed(2);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		const rate = video.playbackRate;
 		window.checkoutPlayer.pause();
-		return { running, set };
+		return { rate, running, set };
 	});
 	expect(moves.running).toBe(true);
+	expect(moves.rate).toBe(2);
 	expect(moves.set).toBeLessThan(8);
 	expect((await read()).paused).toBe(true);
 });
@@ -3550,6 +3554,289 @@ test("a dark page stays dark, and other meta tags are left out", async ({
 	expect(result.dark).toBe(result.live);
 	expect(result.dark).not.toBe(result.light);
 	expect(result.data).not.toContain("private-author");
+});
+
+test("every way a stylesheet can name a hidden value keeps its look, and none of them stops the recording", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			`<p id="quote" data-tip='say "hi"'>1</p><p id="case" data-mode="NIGHT">2</p><p id="part-case" data-view="GRID-secret">3</p>
+			<p id="exact" data-tongue="en">4</p><p id="region" data-tongue="en-secret">5</p><plan-card id="card" tier="gold-secret">6</plan-card>`
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const style = document.createElement("style");
+		style.textContent = `[data-tip='say "hi"'],[data-mode="night" i],[data-view^="grid-" i],[data-tongue|=en],plan-card[tier^="gold-"]{color:rgb(1,2,3)}`;
+		document.head.append(style);
+		await Promise.resolve();
+		document.querySelector("#quote")?.append(document.createElement("hr"));
+		recorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		player.seek(player.duration);
+		const replay = root.querySelector("iframe")?.contentDocument;
+		const colors = [
+			"quote",
+			"case",
+			"part-case",
+			"exact",
+			"region",
+			"card",
+		].map((id) => {
+			const element = replay?.querySelector(`#${id}`);
+			return element && replay?.defaultView?.getComputedStyle(element).color;
+		});
+		return { colors, data: JSON.stringify(events) };
+	});
+	expect(result.colors).toEqual(Array(6).fill("rgb(1, 2, 3)"));
+	expect(result.data).toContain('"tagName":"hr"');
+	expect(result.data).not.toMatch(/-secret/);
+});
+
+test("a canvas that moves or is recorded again keeps its picture", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const ids = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"afterbegin",
+			'<div data-replay-unmask><canvas width="40" height="40"></canvas><section></section></div>'
+		);
+		const canvas = document.querySelector("canvas");
+		const context = canvas?.getContext("2d");
+		if (!canvas || !context) {
+			throw new Error("Missing canvas");
+		}
+		context.fillStyle = "red";
+		context.fillRect(0, 0, 40, 40);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+			canvas: window.recordCanvases({ every: 50, atMost: 50 }),
+		});
+		const pictures = () =>
+			events.flatMap((event) =>
+				event.type === 3 && event.data.source === 0
+					? event.data.attributes
+							.filter(({ attributes }) => attributes.rr_dataURL)
+							.map(({ id }) => id)
+					: []
+			);
+		const until = async (count: number) => {
+			for (let i = 0; i < 60 && pictures().length < count; i++) {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+		};
+		await until(1);
+		document.querySelector("section")?.append(canvas);
+		await until(2);
+		recorder.snapshot();
+		await until(3);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		recorder.stop();
+		return pictures();
+	});
+	expect(ids).toHaveLength(3);
+	expect(new Set(ids).size).toBe(3);
+});
+
+test("a stylesheet meant for dark visitors is answered for the visitor, not the viewer", async ({
+	page,
+}) => {
+	await page.emulateMedia({ colorScheme: "dark" });
+	await loadApp(page);
+	await page.evaluate(() => {
+		document.head.insertAdjacentHTML(
+			"beforeend",
+			'<style media="(prefers-color-scheme: dark)">p{color:rgb(1,2,3)}</style><style media="(prefers-color-scheme: light)">p{color:rgb(4,5,6)}</style>'
+		);
+		document.body.insertAdjacentHTML("beforeend", "<p>Text</p>");
+		window.checkoutEvents = [];
+		window.replayApp
+			.record({ emit: (event) => window.checkoutEvents.push(event) })
+			.stop();
+	});
+	await page.emulateMedia({ colorScheme: "light" });
+	const color = await page.evaluate(() => {
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({
+			root,
+			events: window.checkoutEvents,
+		});
+		player.seek(player.duration);
+		const p = root.querySelector("iframe")?.contentDocument?.querySelector("p");
+		return p && p.ownerDocument.defaultView?.getComputedStyle(p).color;
+	});
+	expect(color).toBe("rgb(1, 2, 3)");
+});
+
+test("an import inside an imported stylesheet still loads, after the layers named before it", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.route("https://fonts.googleapis.com/**", (route) =>
+		route.fulfill({ contentType: "text/css", body: "p{color:rgb(1,2,3)}" })
+	);
+	await page.route("https://shop.example.test/css/**", (route) =>
+		route.fulfill({
+			contentType: "text/css",
+			body: '@import url("https://fonts.googleapis.com/css2?family=Demo"); p{margin:7px}',
+		})
+	);
+	const css = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent =
+			'@layer base, theme; @import "/css/own.css"; p{padding:5px}';
+		const loaded = new Promise((resolve) => {
+			style.onload = resolve;
+		});
+		document.head.append(style);
+		await loaded;
+		const events: ReplayEvent[] = [];
+		window.replayApp.record({ emit: (event) => events.push(event) }).stop();
+		return JSON.stringify(events).match(/@layer base.*?padding/)?.[0];
+	});
+	expect(css).toMatch(
+		/^@layer base, theme;\\n@import url\(.*family=Demo.*\) all;\\n@media all\{p \{ margin: 7px; \}\}\\np \{ padding$/
+	);
+});
+
+test("attributes that wait are flushed and shown as the recording has them", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		const box = document.querySelector("p");
+		if (!box) {
+			throw new Error("Missing checkout");
+		}
+		box.id = "a";
+		box.setAttribute("data-mode", "day");
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.recordDOM({
+			emit: (event) => events.push(event),
+			deferAttributes: () => true,
+		});
+		const last = (key: string) =>
+			events
+				.flatMap((event) =>
+					event.type === 3 && event.data.source === 0
+						? event.data.attributes.map(({ attributes }) => attributes[key])
+						: []
+				)
+				.findLast((value) => value !== undefined);
+		box.id = "b";
+		await Promise.resolve();
+		box.id = "c";
+		recorder.flushAttributes();
+		const flushed = last("id");
+		await Promise.resolve();
+		box.id = "b";
+		await Promise.resolve();
+		recorder.flushAttributes();
+		const back = last("id");
+		box.setAttribute("data-mode", "night");
+		await Promise.resolve();
+		const style = document.createElement("style");
+		style.textContent = '[data-mode="night"]{color:red}';
+		document.head.append(style);
+		await Promise.resolve();
+		const waiting = last("data-mode");
+		recorder.flushAttributes();
+		const shown = last("data-mode");
+		recorder.stop();
+		return { flushed, back, waiting, shown };
+	});
+	expect(result).toEqual({
+		flushed: "c",
+		back: "b",
+		waiting: undefined,
+		shown: "night",
+	});
+});
+
+test("animations the page paused stay put, and resuming moves none of them", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const times = await page.evaluate(() => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			"<style>@keyframes fade{to{opacity:0}} .run,.hold{animation:fade 10s linear both} .hold{animation-play-state:paused}</style><p class='run'></p><p class='hold'></p><p class='late'></p>"
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const late = document.querySelector<HTMLElement>(".late");
+		if (late) {
+			late.style.animation = "fade 10s linear both";
+		}
+		recorder.stop();
+		for (const event of events) {
+			event.timestamp = event.type === 3 ? 5000 : 0;
+		}
+		events.push({
+			type: 5,
+			timestamp: 9000,
+			data: { tag: "end", payload: 0 },
+		});
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		const find = (name: string) =>
+			root
+				.querySelector("iframe")
+				?.contentDocument?.querySelector(name)
+				?.getAnimations()[0];
+		const read = () =>
+			[".run", ".hold", ".late"].map((name) =>
+				Math.round(Number(find(name)?.currentTime))
+			);
+		player.seek(5500);
+		const sought = read();
+		const run = find(".run");
+		if (run) {
+			run.currentTime = 2000;
+		}
+		player.play(5500);
+		player.pause();
+		const resumed = read();
+		player.destroy();
+		return { sought, resumed };
+	});
+	expect(times.sought).toEqual([5500, 0, 500]);
+	expect(times.resumed[0]).toBeLessThan(2500);
+});
+
+test("a color-scheme meta that turns into another one hides its text", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const data = await page.evaluate(() => {
+		document.head.insertAdjacentHTML(
+			"beforeend",
+			'<meta name="color-scheme" content="light dark">'
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const meta = document.querySelector('meta[name="color-scheme"]');
+		meta?.setAttribute("name", "author");
+		meta?.setAttribute("content", "Ada Private");
+		recorder.stop();
+		return JSON.stringify(events);
+	});
+	expect(data).toContain("light dark");
+	expect(data).not.toContain("Private");
 });
 
 for (const [visitor, viewer] of [

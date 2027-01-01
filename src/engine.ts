@@ -38,6 +38,7 @@ export function createPlaybackEngine(
 	finish: () => void
 ) {
 	const screen = createReplayRenderer(stage, options);
+	screen.setSpeed(options.speed);
 	const packets: ReplayEvent[] = [];
 	const events: ReplayEvent[] = [];
 	let start = 0;
@@ -420,6 +421,7 @@ export function createPlaybackEngine(
 			options.onSkip?.(rate > 0);
 		}
 		skipSpeed = rate;
+		screen.setSpeed(rate || speed);
 	}
 
 	function rewindIndex(at: number, snapshot: number) {
@@ -457,6 +459,7 @@ export function createPlaybackEngine(
 		if (!snapshot) {
 			return;
 		}
+		const from = { cursor, position };
 		const last = events[cursor - 1];
 		if (last && cursor > snapshot.index + 1 && time(last) > at) {
 			cursor = rewindIndex(at, snapshot.index);
@@ -479,7 +482,10 @@ export function createPlaybackEngine(
 		}
 		nextInteraction = upperBound(interactions, at, time);
 		draw(at);
-		screen.catchUpAnimations(start + position);
+		// Resuming where playback paused leaves every animation where it was.
+		if (from.cursor !== cursor || from.position !== position) {
+			screen.catchUpAnimations(start + position);
+		}
 	}
 
 	return {
