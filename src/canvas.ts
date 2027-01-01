@@ -25,6 +25,8 @@ export interface CanvasOptions {
 	quality?: number;
 }
 
+/** An empty picture never encodes to more characters than this. */
+const SMALL = 4000;
 const INPUTS = ["pointerdown", "keydown", "wheel", "touchmove"];
 
 function onScreen(element: HTMLCanvasElement) {
@@ -38,6 +40,12 @@ function onScreen(element: HTMLCanvasElement) {
 		top < innerHeight &&
 		left < innerWidth
 	);
+}
+
+function isEmpty(context: CanvasRenderingContext2D) {
+	const { height, width } = context.canvas;
+	const { data } = context.getImageData(0, 0, width, height);
+	return new Uint32Array(data.buffer).every((pixel) => pixel === 0);
 }
 
 /** Records small pictures of the canvases on screen, often while the visitor is active and rarely otherwise. */
@@ -58,10 +66,12 @@ export function recordCanvases({
 			const copy = document.createElement("canvas");
 			copy.width = Math.max(1, Math.round(element.width * scale));
 			copy.height = Math.max(1, Math.round(element.height * scale));
+			const context = copy.getContext("2d");
+			if (!context) {
+				return;
+			}
 			try {
-				copy
-					.getContext("2d")
-					?.drawImage(element, 0, 0, copy.width, copy.height);
+				context.drawImage(element, 0, 0, copy.width, copy.height);
 				copy.toBlob(
 					(blob) => {
 						if (!blob || signal.aborted) {
@@ -70,10 +80,19 @@ export function recordCanvases({
 						const reader = new FileReader();
 						reader.onload = () => {
 							const data = String(reader.result);
-							if (!signal.aborted && sent.get(element) !== data) {
-								sent.set(element, data);
-								send(id, data);
+							if (signal.aborted || sent.get(element) === data) {
+								return;
 							}
+							// A WebGL canvas reads as empty unless it drew in this very frame, which says nothing about what it shows.
+							if (
+								data.length < SMALL &&
+								!(sent.has(element) && element.getContext("2d")) &&
+								isEmpty(context)
+							) {
+								return;
+							}
+							sent.set(element, data);
+							send(id, data);
 						};
 						reader.readAsDataURL(blob);
 					},

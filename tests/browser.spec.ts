@@ -1311,10 +1311,13 @@ test("canvases replay as pictures, except masked, blocked and unreadable ones", 
 		await image.decode();
 		find("foreign").getContext("2d")?.drawImage(image, 0, 0);
 		const scene = find("scene").getContext("webgl");
+		let sceneIsStill = false;
 		const draw = () => {
 			scene?.clearColor(0, 1, 0, 1);
 			scene?.clear(scene.COLOR_BUFFER_BIT);
-			requestAnimationFrame(draw);
+			if (!sceneIsStill) {
+				requestAnimationFrame(draw);
+			}
 		};
 		requestAnimationFrame(draw);
 		window.checkoutEvents = [];
@@ -1323,6 +1326,7 @@ test("canvases replay as pictures, except masked, blocked and unreadable ones", 
 			canvas: window.recordCanvases({ every: 200 }),
 		});
 		await new Promise((resolve) => setTimeout(resolve, 500));
+		sceneIsStill = true;
 		fill("drawing", "rgb(0,0,255)");
 	});
 	await page.locator("button").click();
