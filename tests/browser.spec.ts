@@ -3386,6 +3386,113 @@ test("a dark page stays dark, and other meta tags are left out", async ({
 	expect(result.data).not.toContain("private-author");
 });
 
+for (const [visitor, viewer] of [
+	["dark", "light"],
+	["light", "dark"],
+] as const) {
+	test(`a visitor's ${visitor} page replays ${visitor} to a viewer who prefers ${viewer}`, async ({
+		page,
+	}) => {
+		await page.emulateMedia({ colorScheme: visitor, reducedMotion: "reduce" });
+		await loadApp(page);
+		await page.evaluate(() => {
+			document.head.insertAdjacentHTML(
+				"beforeend",
+				`<style>
+					:root { color-scheme: light dark }
+					#a { color: light-dark(rgb(1, 1, 1), rgb(2, 2, 2)) }
+					@media (prefers-color-scheme: dark) { #b { color: rgb(2, 2, 2) } }
+					@media not all and (prefers-color-scheme: dark) { #b { color: rgb(1, 1, 1) } }
+					@media screen and (prefers-reduced-motion: no-preference) { #c { color: rgb(3, 3, 3) } }
+					@media (hover) and (pointer: fine) { @media (prefers-reduced-motion) { #c { color: rgb(4, 4, 4) } } }
+				</style>`
+			);
+			document.body.insertAdjacentHTML(
+				"beforeend",
+				`<i id="a">a</i><i id="b">b</i><i id="c">c</i>`
+			);
+			const events: ReplayEvent[] = [];
+			Object.assign(window, { events });
+			const recorder = window.replayApp.record({
+				emit: (event) => events.push(event),
+			});
+			const sheet = document.styleSheets[document.styleSheets.length - 1];
+			sheet?.insertRule(
+				"@media (prefers-color-scheme: dark) { #b { top: 2px } }",
+				sheet.cssRules.length
+			);
+			Object.assign(window, { recorder });
+		});
+		const colors = (played: boolean) =>
+			page.evaluate((played) => {
+				const { events } = window as unknown as { events: ReplayEvent[] };
+				let root: Document | null | undefined = document;
+				if (played) {
+					const stage = document.createElement("div");
+					document.body.append(stage);
+					const player = window.replayApp.createPlayer({ root: stage, events });
+					player.seek(player.duration);
+					root = stage.querySelector("iframe")?.contentDocument;
+				}
+				return ["#a", "#b", "#c"].map((id) => {
+					const element = root?.querySelector(id);
+					const style = element && root?.defaultView?.getComputedStyle(element);
+					return `${style?.color} ${style?.top}`;
+				});
+			}, played);
+		const live = await colors(false);
+		await page.evaluate(() => Promise.resolve());
+		const hover = await page.evaluate(() => matchMedia("(hover)").matches);
+		expect(live[2]).toContain(hover ? "rgb(4, 4, 4)" : "rgb");
+		await page.evaluate(() =>
+			(window as unknown as { recorder: { stop: () => void } }).recorder.stop()
+		);
+		await page.emulateMedia({
+			colorScheme: viewer,
+			reducedMotion: "no-preference",
+		});
+		expect(await colors(true)).toEqual(live);
+	});
+}
+
+test("a page that turns dark while it is recorded turns dark in the replay", async ({
+	page,
+}) => {
+	await page.emulateMedia({ colorScheme: "light" });
+	await loadApp(page);
+	await page.evaluate(() => {
+		document.head.insertAdjacentHTML(
+			"beforeend",
+			"<style>@media (prefers-color-scheme: dark) { body { color: rgb(2, 2, 2) } }</style>"
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		Object.assign(window, { events, recorder });
+	});
+	await page.waitForTimeout(100);
+	await page.emulateMedia({ colorScheme: "dark" });
+	await page.waitForTimeout(100);
+	await page.emulateMedia({ colorScheme: "light" });
+	const result = await page.evaluate(() => {
+		const { events } = window as unknown as { events: ReplayEvent[] };
+		const stage = document.createElement("div");
+		document.body.append(stage);
+		const player = window.replayApp.createPlayer({ root: stage, events });
+		const snapshots = events.filter(({ type }) => type === 2);
+		const colorAt = (time: number) => {
+			player.seek(time - (events[0]?.timestamp ?? 0));
+			const replay = stage.querySelector("iframe")?.contentDocument;
+			return replay && replay.defaultView?.getComputedStyle(replay.body).color;
+		};
+		return [1, 0, 1].map((index) => colorAt(snapshots[index]?.timestamp ?? 0));
+	});
+	expect(result[0]).toBe("rgb(2, 2, 2)");
+	expect(result[1]).not.toBe("rgb(2, 2, 2)");
+	expect(result[2]).toBe("rgb(2, 2, 2)");
+});
+
 test("responsive pictures replay the source the browser chose", async ({
 	page,
 }) => {

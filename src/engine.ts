@@ -51,9 +51,11 @@ export function createPlaybackEngine(
 		at: number;
 		index: number;
 		viewport: Viewport;
+		media?: string[];
 		marker?: Point;
 	}[] = [];
 	let href: string | undefined;
+	let media: string[] | undefined;
 	let marker: Point | undefined;
 	let markerTime = 0;
 	let hasFrames = false;
@@ -118,7 +120,7 @@ export function createPlaybackEngine(
 		if (event.type === EVENT_FULL_SNAPSHOT) {
 			interactions.push(timed);
 			snapshotTime = duration;
-			snapshots.push({ at: duration, index, viewport, marker });
+			snapshots.push({ at: duration, index, viewport, media, marker });
 			hasFrames = false;
 		} else if (event.type === EVENT_META) {
 			interactions.push(timed);
@@ -132,6 +134,7 @@ export function createPlaybackEngine(
 			}
 			href = event.data.href;
 			viewport = event.data;
+			media = event.data.media ?? media;
 		} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 			const { data } = event;
 			const { source } = data;
@@ -185,6 +188,7 @@ export function createPlaybackEngine(
 	}
 	function clearIndex() {
 		href = undefined;
+		media = undefined;
 		marker = undefined;
 		markerTime = 0;
 		hasFrames = false;
@@ -463,6 +467,7 @@ export function createPlaybackEngine(
 		}
 		if (cursor <= snapshot.index) {
 			screen.resize(snapshot.viewport);
+			screen.setMedia(snapshot.media);
 			cursor = snapshot.index;
 			const opening = events[cursor++];
 			if (opening) {

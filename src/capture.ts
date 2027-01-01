@@ -205,6 +205,19 @@ function isColorScheme(node: Element) {
 	return Element.prototype.matches.call(node, 'meta[name="color-scheme" i]');
 }
 
+/** What a stylesheet can ask about the visitor's device and wishes, and the player's device would answer differently. */
+const VISITOR_MEDIA = [
+	"prefers-color-scheme:dark",
+	"prefers-color-scheme:light",
+	"prefers-reduced-motion:reduce",
+	"hover:hover",
+	"any-hover:hover",
+	"pointer:fine",
+	"pointer:coarse",
+	"any-pointer:fine",
+	"any-pointer:coarse",
+];
+
 const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
 
 export function isStyleElement(
@@ -322,7 +335,7 @@ export function startRecording(
 				observers,
 				controller.signal,
 				active,
-				() => snapshot(true),
+				snapshot,
 				fail
 			);
 			if (!controller.signal.aborted) {
@@ -362,7 +375,7 @@ function observeDocument(
 	observers: Observers,
 	signal: AbortSignal,
 	active: () => boolean,
-	refresh: () => void,
+	refresh: (required?: boolean) => void,
 	fail: (error: unknown) => void
 ):
 	| ((mode?: "snapshot" | "privacy" | "attributes" | "due attributes") => void)
@@ -1145,7 +1158,7 @@ function observeDocument(
 		});
 		if (needsSnapshot) {
 			if (!replacing) {
-				refresh();
+				refresh(true);
 			}
 			return;
 		}
@@ -1526,10 +1539,20 @@ function observeDocument(
 		return;
 	}
 	const timestamp = Date.now();
+	const media = VISITOR_MEDIA.filter((query) => {
+		const list = matchMedia(`(${query})`);
+		list.addEventListener?.("change", () => refresh(), { signal });
+		return list.matches;
+	});
 	emit({
 		type: EVENT_META,
 		timestamp,
-		data: { href: location.href, width: innerWidth, height: innerHeight },
+		data: {
+			href: location.href,
+			width: innerWidth,
+			height: innerHeight,
+			media,
+		},
 	});
 	const snapshot: ReplayEvent = {
 		type: EVENT_FULL_SNAPSHOT,

@@ -61,6 +61,11 @@ const CLEAR_IMAGE =
 	"data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /** Seconds a playing video may be off before it is moved, which makes it stutter. */
 const MEDIA_DRIFT = 0.3;
+/** What a stylesheet says that the viewer's own browser would answer for the visitor. */
+const ABOUT_VISITOR =
+	/:hover|[(\s](?:prefers-(?:color-scheme|reduced-motion)|(?:any-)?(?:hover|pointer))\s*[:)]|color-scheme\s*:/i;
+const VISITOR_QUERY =
+	/\(\s*(prefers-color-scheme|prefers-reduced-motion|(?:any-)?(?:hover|pointer))\s*(?::\s*([a-z-]+)\s*)?\)/gi;
 const SHOWS_SOURCE = new Set(["img", "video", "source"]);
 const STRICT_POLICY =
 	"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
@@ -93,6 +98,7 @@ export function createReplayRenderer(
 	const sheets = new Map<number, CSSStyleSheet>();
 	const playbackSheets = new Map<Document, CSSStyleSheet>();
 	let paused = true;
+	let media: string[] | undefined;
 	const scrolls = new Map<Element | Document, ScrollToOptions>();
 	const pendingScrolls = new Set<Element | Document>();
 	// Safari runs no listeners inside a scriptless frame, so the page is also watched from outside.
@@ -248,7 +254,34 @@ export function createReplayRenderer(
 			: undefined;
 	}
 
-	function rewriteHoverRule(rule: CSSRule) {
+	function asVisitor(query: string) {
+		const held = media;
+		return held
+			? query.replace(VISITOR_QUERY, (_, name: string, value?: string) => {
+					const feature = `${name}:`.toLowerCase();
+					const any = held.some((item) => item.startsWith(feature));
+					const holds = /^no/i.test(value ?? "")
+						? !any
+						: value
+							? held.includes(feature + value.toLowerCase())
+							: any;
+					return holds ? "(min-width:0)" : "(max-width:0)";
+				})
+			: query;
+	}
+
+	/** A page that follows the visitor's choice of light or dark. */
+	function chosenScheme(value: unknown) {
+		return media &&
+			/\blight\b/i.test(String(value)) &&
+			/\bdark\b/i.test(String(value))
+			? media.includes("prefers-color-scheme:dark")
+				? "dark"
+				: "light"
+			: undefined;
+	}
+
+	function adaptRule(rule: CSSRule) {
 		if (
 			"selectorText" in rule &&
 			typeof rule.selectorText === "string" &&
@@ -259,20 +292,34 @@ export function createReplayRenderer(
 				(part) => (part === ":hover" ? "[data-rr-hover]" : part)
 			);
 		}
+		if ("media" in rule) {
+			const list = rule.media as MediaList;
+			const query = asVisitor(list.mediaText);
+			if (query !== list.mediaText) {
+				list.mediaText = query;
+			}
+		}
+		if (hasStyle(rule)) {
+			const scheme = chosenScheme(rule.style.getPropertyValue("color-scheme"));
+			if (scheme) {
+				rule.style.setProperty(
+					"color-scheme",
+					scheme,
+					rule.style.getPropertyPriority("color-scheme")
+				);
+			}
+		}
 		if (isGroup(rule)) {
 			for (const child of rule.cssRules) {
-				rewriteHoverRule(child);
+				adaptRule(child);
 			}
 		}
 	}
 
-	function rewriteHoverSelectors(
-		sheet: CSSStyleSheet | null | undefined,
-		css: string
-	) {
-		if (sheet && /:hover/i.test(css)) {
+	function adaptSheet(sheet: CSSStyleSheet | null | undefined, css: string) {
+		if (sheet && ABOUT_VISITOR.test(css)) {
 			for (const rule of sheet.cssRules) {
-				rewriteHoverRule(rule);
+				adaptRule(rule);
 			}
 		}
 	}
@@ -403,6 +450,12 @@ export function createReplayRenderer(
 		}
 		if (value === null) {
 			elementMethods.removeAttribute.call(el, name);
+		} else if (el.localName === "meta" && key === "content") {
+			elementMethods.setAttribute.call(
+				el,
+				key,
+				chosenScheme(value) ?? String(value)
+			);
 		} else if (typeof value === "object") {
 			if (key !== "style") {
 				return;
@@ -1073,7 +1126,7 @@ export function createReplayRenderer(
 					} else {
 						sheet?.replaceSync(css);
 					}
-					rewriteHoverSelectors(owner?.sheet ?? sheet, css);
+					adaptSheet(owner?.sheet ?? sheet, css);
 					return;
 				}
 				if (!sheet) {
@@ -1088,8 +1141,8 @@ export function createReplayRenderer(
 					if (target) {
 						const inserted = target.parent.insertRule(rule, target.index);
 						const added = target.parent.cssRules[inserted];
-						if (added && /:hover/i.test(rule)) {
-							rewriteHoverRule(added);
+						if (added && ABOUT_VISITOR.test(rule)) {
+							adaptRule(added);
 						}
 					}
 				}
@@ -1109,7 +1162,7 @@ export function createReplayRenderer(
 					const sheet = sheets.get(styleId) ?? new win.CSSStyleSheet();
 					const css = rules.map(({ rule }) => rule).join("\n");
 					sheet.replaceSync(css);
-					rewriteHoverSelectors(sheet, css);
+					adaptSheet(sheet, css);
 					sheets.set(styleId, sheet);
 				}
 				adoptSheets(
@@ -1167,6 +1220,7 @@ export function createReplayRenderer(
 		try {
 			if (event.type === EVENT_META) {
 				resize(event.data);
+				media = event.data.media ?? media;
 			} else if (event.type === EVENT_FULL_SNAPSHOT && frame.contentDocument) {
 				clearPageState();
 				pageStart = timestamp;
@@ -1266,7 +1320,7 @@ export function createReplayRenderer(
 		followAllMedia();
 		drawCanvases();
 		for (const el of changedStyles) {
-			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
+			adaptSheet(styleElement(el)?.sheet, el.textContent ?? "");
 		}
 		changedStyles.clear();
 		if (pendingScrolls.size) {
@@ -1359,6 +1413,9 @@ export function createReplayRenderer(
 		move,
 		scrollOf,
 		resize,
+		setMedia(value: string[] | undefined) {
+			media = value;
+		},
 		paint,
 		catchUpAnimations,
 		setPaused,
