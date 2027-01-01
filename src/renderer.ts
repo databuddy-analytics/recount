@@ -7,6 +7,7 @@ import {
 	MEDIA_PLAY,
 	MOUSE_BLUR,
 	MOUSE_CLICK,
+	MOUSE_DOWN,
 	MOUSE_FOCUS,
 	MOUSE_TOUCH_START,
 	NODE_CDATA,
@@ -36,6 +37,7 @@ import type {
 	IncrementalData,
 	MutationData,
 	Point,
+	SerializedElement,
 	SerializedNode,
 	StyleChange,
 	Viewport,
@@ -46,7 +48,7 @@ import {
 	nodeProperty,
 	scrollPosition,
 } from "./observers";
-import { ignoredAttribute } from "./privacy";
+import { ignoredAttribute, isTypedField } from "./privacy";
 
 export interface RenderOptions {
 	onResize?: (size: Viewport) => void;
@@ -87,6 +89,8 @@ export function createReplayRenderer(
 	let paused = true;
 	const scrolls = new Map<Element | Document, ScrollToOptions>();
 	const pendingScrolls = new Set<Element | Document>();
+	// Safari runs no listeners inside a scriptless frame, so the page is also watched from outside.
+	const pageSize = new ResizeObserver(restoreScrolls);
 	const hovered: Element[] = [];
 	const changedStyles = new Set<Element>();
 	const inlineSheets = new Set<Element>();
@@ -97,6 +101,11 @@ export function createReplayRenderer(
 	}
 	const popovers = new Map<Element, boolean>();
 	const playing = new Map<number, PlayingMedia>();
+	const roots = new Map<Node, Document | ShadowRoot>();
+	const inserted = new WeakMap<Node, number>();
+	const restyled = new WeakMap<Node, number>();
+	let pageStart = 0;
+	let pointerInput = false;
 	let timestamp = 0;
 	let ripple: Animation | undefined;
 	let pointer: (Point & { id?: number; click?: boolean }) | undefined;
@@ -138,6 +147,9 @@ export function createReplayRenderer(
 			rules +=
 				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
 		}
+		// Without scripts, browsers draw controls the page never asked for.
+		rules +=
+			"video:not([controls])::-webkit-media-controls{display:none!important}";
 		return "CSSLayerBlockRule" in window ? `@layer{${rules}}` : rules;
 	}
 
@@ -155,6 +167,7 @@ export function createReplayRenderer(
 		root: Document | ShadowRoot,
 		styles: CSSStyleSheet[] = []
 	) {
+		roots.set(root, root);
 		const owner = isDocument(root) ? root : root.ownerDocument;
 		const win = owner.defaultView;
 		if (!win || !("adoptedStyleSheets" in root)) {
@@ -187,6 +200,8 @@ export function createReplayRenderer(
 		policy.content = contentSecurityPolicy;
 		root.head.append(policy);
 		secured.add(root);
+		root.addEventListener("load", restoreScrolls, true);
+		root.fonts?.addEventListener("loadingdone", restoreScrolls);
 	}
 
 	function resetDocument(
@@ -262,11 +277,11 @@ export function createReplayRenderer(
 			target =
 				Reflect.get(elementMethods, "assignedSlot", target) ??
 				nodeProperty(target, "parentElement") ??
-				hoverParent(target);
+				parentAcrossRoots(target);
 		}
 	}
 
-	function hoverParent(element: Element): Element | undefined {
+	function parentAcrossRoots(element: Element): Element | undefined {
 		const root = Node.prototype.getRootNode.call(element);
 		const win = nodeProperty(element, "ownerDocument")?.defaultView;
 		return win && root instanceof win.ShadowRoot
@@ -282,6 +297,7 @@ export function createReplayRenderer(
 	}
 
 	function unregisterTree(node: Node) {
+		roots.delete(node);
 		if (isContainer(node)) {
 			scrolls.delete(node);
 		}
@@ -329,7 +345,8 @@ export function createReplayRenderer(
 			key === "autofocus" ||
 			key === "action" ||
 			key === "formaction" ||
-			key === "is"
+			key === "is" ||
+			(el.localName === "meta" && key !== "name" && key !== "content")
 		) {
 			return;
 		}
@@ -498,6 +515,13 @@ export function createReplayRenderer(
 		"set",
 		"discard",
 	]);
+	/** The only `meta` that changes how a page looks without reaching the network. */
+	function setsColorScheme({ tagName, attributes }: SerializedElement) {
+		return (
+			tagName.toLowerCase() === "meta" &&
+			String(attributes?.name).toLowerCase() === "color-scheme"
+		);
+	}
 	function trySetMediaControls(
 		element: HTMLMediaElement,
 		rate: unknown,
@@ -548,7 +572,10 @@ export function createReplayRenderer(
 			}
 			case NODE_ELEMENT: {
 				const tag = data.tagName.toLowerCase();
-				if (inert.has(tag) || !/^[a-z][a-z0-9-]*$/.test(tag)) {
+				if (
+					(inert.has(tag) && !setsColorScheme(data)) ||
+					!/^[a-z][a-z0-9-]*$/.test(tag)
+				) {
 					return;
 				}
 				const win = doc.defaultView;
@@ -742,6 +769,10 @@ export function createReplayRenderer(
 		const next =
 			nextId || !sibling ? sibling : nodeProperty(sibling, "nextSibling");
 		mount(host, node, next ?? undefined);
+		const added = nodes.get(node.id);
+		if (added) {
+			inserted.set(added, timestamp);
+		}
 		childrenChanged(host);
 	}
 
@@ -773,6 +804,21 @@ export function createReplayRenderer(
 	function queueScroll(target: Element | Document, options: ScrollToOptions) {
 		scrolls.set(target, { ...options, behavior: "instant" });
 		pendingScrolls.add(target);
+	}
+
+	function scrollTo(target: Element | Document, position: ScrollToOptions) {
+		if (isDocument(target)) {
+			target.defaultView?.scrollTo(position);
+		} else {
+			Reflect.apply(elementMethods.scrollTo, target, [position]);
+		}
+	}
+
+	// A page can be too short for its offset until images, styles and fonts load.
+	function restoreScrolls() {
+		for (const [target, position] of scrolls) {
+			scrollTo(target, position);
+		}
 	}
 
 	function move(
@@ -827,6 +873,9 @@ export function createReplayRenderer(
 					const el = getElement(id);
 					if (el) {
 						setAttributes(el, attributes);
+						if (Object.keys(attributes).some((key) => key !== "style")) {
+							restyled.set(el, timestamp);
+						}
 						const mode = attributes.rr_open_mode;
 						if (mode === "popover" || mode === null) {
 							popovers.set(el, mode !== null);
@@ -855,6 +904,7 @@ export function createReplayRenderer(
 			}
 			case SOURCE_MOUSE_INTERACTION: {
 				const { x, y, id, type } = change;
+				pointerInput ||= type === MOUSE_DOWN || type === MOUSE_TOUCH_START;
 				if (x !== undefined && y !== undefined) {
 					pointer = {
 						x,
@@ -867,7 +917,12 @@ export function createReplayRenderer(
 				const win = el?.ownerDocument.defaultView;
 				if (win && el instanceof win.HTMLElement) {
 					if (type === MOUSE_FOCUS) {
-						el.focus({ preventScroll: true });
+						const ring = isTypedField(el) || !pointerInput;
+						el.focus({
+							preventScroll: true,
+							...(!ring && { focusVisible: false }),
+						});
+						pointerInput = false;
 					}
 					if (type === MOUSE_BLUR) {
 						el.blur();
@@ -1024,6 +1079,9 @@ export function createReplayRenderer(
 	}
 
 	function clearPageState() {
+		pageSize.disconnect();
+		roots.clear();
+		pointerInput = false;
 		nodes.clear();
 		playing.clear();
 		popovers.clear();
@@ -1047,11 +1105,13 @@ export function createReplayRenderer(
 				resize(event.data);
 			} else if (event.type === EVENT_FULL_SNAPSHOT && frame.contentDocument) {
 				clearPageState();
+				pageStart = timestamp;
 				mount(frame.contentDocument, event.data.node);
 				if (marker) {
 					pointer = { x: marker.x, y: marker.y };
 				}
 				queueScroll(frame.contentDocument, event.data.initialOffset);
+				pageSize.observe(frame.contentDocument.documentElement);
 			} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 				applyChange(event.data);
 			}
@@ -1061,6 +1121,35 @@ export function createReplayRenderer(
 		} finally {
 			if (inlineSheets.size) {
 				inlineSheets.clear();
+			}
+		}
+	}
+
+	function startOf(target: Element) {
+		let start = Math.max(pageStart, restyled.get(target) ?? 0);
+		let node: Element | undefined = target;
+		while (node) {
+			start = Math.max(start, inserted.get(node) ?? 0);
+			node = nodeProperty(node, "parentElement") ?? parentAcrossRoots(node);
+		}
+		return start;
+	}
+
+	/** A seek draws the page at once, so what had faded in by then starts over. Move it on. */
+	function catchUpAnimations(now: number) {
+		for (const root of roots.values()) {
+			const owner = isDocument(root) ? root : root.ownerDocument;
+			const win = owner.defaultView;
+			for (const animation of root.getAnimations?.() ?? []) {
+				const { effect, timeline } = animation;
+				if (
+					win &&
+					timeline === owner.timeline &&
+					effect instanceof win.KeyframeEffect &&
+					effect.target
+				) {
+					animation.currentTime = Math.max(0, now - startOf(effect.target));
+				}
 			}
 		}
 	}
@@ -1098,14 +1187,13 @@ export function createReplayRenderer(
 			if (!position.left && !position.top) {
 				scrolls.delete(target);
 			}
-			if (isDocument(target)) {
-				target.defaultView?.scrollTo(position);
-			} else if (
+			if (
+				isDocument(target) ||
 				pendingScrolls.has(target) ||
 				target.scrollTop !== position.top ||
 				target.scrollLeft !== position.left
 			) {
-				Reflect.apply(elementMethods.scrollTo, target, [position]);
+				scrollTo(target, position);
 			}
 		}
 		pendingScrolls.clear();
@@ -1169,6 +1257,7 @@ export function createReplayRenderer(
 		scrollOf,
 		resize,
 		paint,
+		catchUpAnimations,
 		setPaused,
 		destroy() {
 			clearPageState();

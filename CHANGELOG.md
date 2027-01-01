@@ -3,6 +3,13 @@
 ## 1.1.6
 
 - Add `deferAttributes`, which lets an application put off recording an element whose attributes change many times a second, and `recorder.flushAttributes()`, which records what waits. Recount doesn't read a waiting element, so an animation costs far less while it runs. Changes that show or hide content, or that block or mask it, are never put off.
+- Show a masked attribute value when a stylesheet on the page names it, as `[data-view="grid"]` does, so elements styled that way keep their look. The rest of a value that only partly matches stays masked.
+- Record the picture the browser chose from `srcset`, `sizes` and `<picture>`, and a new one when that choice changes.
+- Recognize `/_next/image/` and `/_vercel/image/` addresses that end in a slash.
+- Record `<meta name="color-scheme">`, so a dark page replays dark. Other `meta` elements are still left out.
+- Return to the recorded scroll position once late pictures, styles and fonts make the page long enough.
+- After a seek, show entrance animations as far along as they were at that moment, so menus, drawers and sections that had faded in are no longer invisible. Animations driven by scrolling are left alone.
+- Hide the controls browsers draw on videos that never had any, and the keyboard focus ring after a click.
 
 ## 1.1.5
 

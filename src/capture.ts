@@ -28,12 +28,15 @@ import {
 	NODE_DOCUMENT_TYPE,
 	NODE_ELEMENT,
 	NODE_TEXT,
+	SOURCE_ADOPTED_STYLE_SHEET,
 	SOURCE_MOUSE_INTERACTION,
 	SOURCE_MUTATION,
 	SOURCE_SCROLL,
+	SOURCE_STYLE_SHEET_RULE,
 } from "./codes";
 import type { Recorder } from "./dom";
 import type {
+	IncrementalData,
 	ReplayEvent,
 	MutationData,
 	SerializedNode,
@@ -45,10 +48,13 @@ import type { RecordOptions } from "./record";
 import type { frameConnections } from "./frames";
 import type { observeInteractions } from "./interactions";
 import {
+	canHideAttribute,
 	cleanRecorderEvent,
+	cleanReplayUrl,
 	cleanStyleUrls,
 	createRepeatFinder,
 	hidesScroll,
+	hiddenAttribute,
 	ignoredAttribute,
 	isNumericDisplay,
 	isTypedField,
@@ -58,6 +64,7 @@ import {
 	unchangedAttribute,
 	type MaskPath,
 } from "./privacy";
+import { createStyledValues } from "./selectors";
 import type { DocumentStyles, styleObserver } from "./styles";
 
 type Root = Document | ShadowRoot;
@@ -192,6 +199,10 @@ function styleChange(
 		}
 	}
 	return changes;
+}
+
+function isColorScheme(node: Element) {
+	return Element.prototype.matches.call(node, 'meta[name="color-scheme" i]');
 }
 
 const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
@@ -390,8 +401,12 @@ function observeDocument(
 				}
 			}
 		}
+		if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
+			learnStyles(event.data);
+		}
 		try {
 			const clean = cleanRecorderEvent(event, {
+				styled,
 				base,
 				attributeTargets,
 				maskDisplayValues: config.maskDisplayValues,
@@ -407,7 +422,10 @@ function observeDocument(
 		} catch (error) {
 			fail(error);
 		}
+		revealStyled();
 	};
+	const styled = createStyledValues(canHideAttribute);
+	const sentImages = new WeakMap<Element, string>();
 	let lastId = 0;
 	const nextId = () => ++lastId;
 	const documents = new WeakMap<Node, NodeIds>();
@@ -447,6 +465,70 @@ function observeDocument(
 		const ids = idsFor(node);
 		return ids && (ids.get(node) ?? -1);
 	};
+	function learnStyles(data: IncrementalData) {
+		if (data.source === SOURCE_STYLE_SHEET_RULE) {
+			styled.learn(data.replaceSync ?? data.replace ?? "");
+			data.adds?.forEach(({ rule }) => styled.learn(rule));
+		} else if (data.source === SOURCE_ADOPTED_STYLE_SHEET) {
+			for (const { rules: added } of data.styles ?? []) {
+				added.forEach(({ rule }) => styled.learn(rule));
+			}
+		}
+	}
+	/** A stylesheet that arrives later can name values already written as hidden. */
+	function revealStyled() {
+		const selector = styled.takeNew();
+		if (!selector) {
+			return;
+		}
+		const attributes: AttributeMutation[] = [];
+		const targets = new Map<number, Element>();
+		for (const root of roots.keys()) {
+			for (const element of root.querySelectorAll(selector)) {
+				const id = idFor(element);
+				if (!id || id < 0) {
+					continue;
+				}
+				const tag = localName(element);
+				const shown: Record<string, string> = {};
+				for (const key of elementMethods.getAttributeNames.call(element)) {
+					const value = elementMethods.getAttribute.call(element, key) ?? "";
+					const written = hiddenAttribute(key, value, tag);
+					if (
+						written !== undefined &&
+						written !== hiddenAttribute(key, value, tag, styled)
+					) {
+						shown[key] = value;
+					}
+				}
+				if (Object.keys(shown).length) {
+					attributes.push({ id, attributes: shown });
+					targets.set(id, element);
+				}
+			}
+		}
+		if (attributes.length) {
+			emit(
+				incrementalEvent({
+					source: SOURCE_MUTATION,
+					adds: [],
+					removes: [],
+					texts: [],
+					attributes,
+				}),
+				undefined,
+				targets
+			);
+		}
+	}
+	/** The picture the browser chose, which `srcset`, `sizes` and `<source>` decide together. */
+	function chosenImage(image: HTMLImageElement) {
+		const chosen =
+			image.srcset || isTag(image.parentNode, "picture")
+				? image.currentSrc
+				: "";
+		return cleanReplayUrl(chosen, config.maskPath, image.baseURI);
+	}
 	function flushScrolls() {
 		layout?.disconnect();
 		initialScrolls.clear();
@@ -526,6 +608,11 @@ function observeDocument(
 		return false;
 	}
 	function styleContent(node: HTMLStyleElement | SVGStyleElement) {
+		const css = styleSource(node);
+		styled.learn(css);
+		return css;
+	}
+	function styleSource(node: HTMLStyleElement | SVGStyleElement) {
 		if (node.sheet) {
 			return sheetText(node.sheet, config.maskPath) ?? "";
 		}
@@ -557,6 +644,7 @@ function observeDocument(
 			if (CSS_IMPORT.test(value)) {
 				return "";
 			}
+			styled.learn(value);
 			return cleanStyleUrls(value, config.maskPath, node.baseURI);
 		}
 		return maskAs(policy, value);
@@ -622,7 +710,7 @@ function observeDocument(
 			tagName === "script" ||
 			tagName === "noscript" ||
 			tagName === "base" ||
-			tagName === "meta" ||
+			(tagName === "meta" && !isColorScheme(node)) ||
 			tagName === "template"
 		) {
 			return;
@@ -691,6 +779,15 @@ function observeDocument(
 					}
 				}
 				break;
+			case "img":
+				if (isTag(node, "img")) {
+					const chosen = chosenImage(node);
+					if (chosen) {
+						attrs.src = chosen;
+					}
+					sentImages.set(node, String(attrs.src ?? ""));
+				}
+				break;
 			case "video":
 			case "audio":
 				if (
@@ -716,6 +813,7 @@ function observeDocument(
 				if (isTag(node, "link") && node.sheet) {
 					const css = sheetText(node.sheet, config.maskPath);
 					if (css !== undefined) {
+						styled.learn(css);
 						attrs._cssText = css;
 					}
 				}
@@ -997,7 +1095,7 @@ function observeDocument(
 					needsSnapshot = true;
 					return;
 				}
-				if (added || unchangedAttribute(key, old, value, tag)) {
+				if (added || unchangedAttribute(key, old, value, tag, styled)) {
 					Reflect.deleteProperty(attributes, key);
 					continue;
 				}
@@ -1017,11 +1115,15 @@ function observeDocument(
 				if (typedValue) {
 					sentValues.set(target, value ?? "");
 				}
+				if (key === "src" && tag === "img") {
+					sentImages.set(target, value ?? "");
+				}
 				if (key === "data-replay-label") {
 					(relabeled ??= new Set()).add(target);
 				}
 				if (
 					tag.includes("-") ||
+					tag === "meta" ||
 					(!config.maskDisplayValues && (key === "href" || key === "value"))
 				) {
 					(attributeTargets ??= new Map()).set(id, target);
@@ -1249,6 +1351,34 @@ function observeDocument(
 			characterDataOldValue: true,
 		});
 		onAbort(local, () => observer.disconnect());
+		root.addEventListener(
+			"load",
+			({ target }) => {
+				if (!isTag(target, "img")) {
+					return;
+				}
+				const chosen = chosenImage(target);
+				const id = idFor(target);
+				if (!chosen || !id || id < 0) {
+					return;
+				}
+				const sent = sentImages.get(target) ?? "";
+				if (cleanReplayUrl(sent, config.maskPath, doc.baseURI) === chosen) {
+					return;
+				}
+				sentImages.set(target, chosen);
+				emit(
+					incrementalEvent({
+						source: SOURCE_MUTATION,
+						adds: [],
+						removes: [],
+						texts: [],
+						attributes: [{ id, attributes: { src: chosen } }],
+					})
+				);
+			},
+			{ capture: true, signal: local }
+		);
 		root.addEventListener(
 			"toggle",
 			({ target }) => {

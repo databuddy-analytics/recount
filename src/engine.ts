@@ -479,6 +479,7 @@ export function createPlaybackEngine(
 		}
 		nextInteraction = upperBound(interactions, at, time);
 		draw(at);
+		screen.catchUpAnimations(start + position);
 	}
 
 	return {

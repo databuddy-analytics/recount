@@ -14,6 +14,7 @@ import type {
 	StyleChange,
 } from "./events";
 import { inEditable, isTag, localName, nodeProperty } from "./observers";
+import type { StyledValues } from "./selectors";
 
 export type MaskPath = (pathname: string) => string;
 
@@ -21,6 +22,7 @@ interface ReplayPrivacyOptions {
 	base?: string;
 	maskPath?: MaskPath;
 	maskDisplayValues?: boolean;
+	styled?: StyledValues;
 	attributeTargets?: ReadonlyMap<number, Element>;
 }
 
@@ -125,7 +127,8 @@ const STYLE_ATTRIBUTES = new Set([
 	"style",
 ]);
 const LOCAL_RESOURCE = /^#[a-zA-Z_:][\w.:-]*$/;
-const IMAGE_OPTIMIZER = /\/_(?:next|vercel)\/image$/;
+const IMAGE_OPTIMIZER = /\/_(?:next|vercel)\/image\/?$/;
+const COLOR_SCHEME = /^[a-z\s-]*$/i;
 const WHITESPACE = /\s/;
 const NON_WHITESPACE = /\S/g;
 const CSS_RESOURCE = /(?:url|image-set)\(|\\[a-z\d-]/i;
@@ -283,11 +286,41 @@ function holdsAppState(key: string, value: string, tag?: string): boolean {
 	);
 }
 
+/** Whether an attribute can be written hidden, on a custom element if nowhere else. */
+export function canHideAttribute(key: string): boolean {
+	return key.startsWith("data-")
+		? masksText(key)
+		: key !== "value" && !masksText(key) && holdsAppState(key, "", "x-");
+}
+
+/** How an attribute whose value is hidden is written, or nothing when its value isn't hidden. */
+export function hiddenAttribute(
+	key: string,
+	value: string,
+	tag: string | undefined,
+	styled?: StyledValues
+): string | undefined {
+	if (tag === "meta" && key === "content" && COLOR_SCHEME.test(value)) {
+		return;
+	}
+	if (masksText(key)) {
+		const mask = maskText(value);
+		return key.startsWith("data-")
+			? (styled?.keep(key, value, mask) ?? mask)
+			: mask;
+	}
+	if (holdsAppState(key, value, tag)) {
+		return styled?.keep(key, value) ?? "";
+	}
+	return undefined;
+}
+
 export function unchangedAttribute(
 	key: string,
 	old: string | null | undefined,
 	value: string | null,
-	tag: string
+	tag: string,
+	styled?: StyledValues
 ) {
 	if (old === value) {
 		return key !== "open";
@@ -295,13 +328,9 @@ export function unchangedAttribute(
 	if (value === null || old == null) {
 		return false;
 	}
-	if (holdsAppState(key, old, tag) && holdsAppState(key, value, tag)) {
-		return true;
-	}
+	const hidden = hiddenAttribute(key, value, tag, styled);
 	return (
-		old.length === value.length &&
-		masksText(key) &&
-		maskText(old) === maskText(value)
+		hidden !== undefined && hidden === hiddenAttribute(key, old, tag, styled)
 	);
 }
 
@@ -421,7 +450,7 @@ export function ignoredAttribute(key: string) {
 
 function cleanAttributes(
 	input: Attributes | AttributeMutation["attributes"],
-	{ maskPath, base, maskDisplayValues }: ReplayPrivacyOptions,
+	{ maskPath, base, maskDisplayValues, styled }: ReplayPrivacyOptions,
 	svg = false,
 	tag?: string
 ): boolean {
@@ -439,6 +468,8 @@ function cleanAttributes(
 		}
 		retained = true;
 		if (typeof value === "string") {
+			const hidden =
+				key === "value" ? undefined : hiddenAttribute(key, value, tag, styled);
 			if (key === "value") {
 				if (
 					maskDisplayValues ||
@@ -449,10 +480,8 @@ function cleanAttributes(
 						? value && FIELD_MASK
 						: "*".repeat(value.length);
 				}
-			} else if (masksText(key)) {
-				input[name] = maskText(value);
-			} else if (holdsAppState(key, value, tag)) {
-				input[name] = "";
+			} else if (hidden !== undefined) {
+				input[name] = hidden;
 			} else if (URL_ATTRIBUTES.has(key)) {
 				if (
 					((svg && key === "href") ||

@@ -1117,6 +1117,102 @@ test("pausing and finishing freeze CSS animations without starting authored paus
 	]);
 });
 
+test("a seek lands on a menu that has faded in, and partway through one that hasn't", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const opacities = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent = `@keyframes fade{from{opacity:0}to{opacity:1}}
+			aside,p.shown{animation:fade 1s linear both}`;
+		document.head.append(style);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({ emit: (e) => events.push(e) });
+		const menu = document.createElement("aside");
+		menu.attachShadow({ mode: "open" }).innerHTML =
+			"<style>@keyframes fade{from{opacity:0}to{opacity:1}} i{display:block;animation:fade 1s linear both}</style><i>Item</i>";
+		document.body.append(menu);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		document.querySelector("p")?.classList.add("shown");
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		document.body.className = "open";
+		recorder.stop();
+		let change = 0;
+		for (const event of events) {
+			event.timestamp = event.type === 3 ? ++change * 2000 : 0;
+		}
+		events.push({ type: 5, timestamp: 9000, data: { tag: "end", payload: 0 } });
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		const read = (at: number) => {
+			player.seek(at);
+			const doc = root.querySelector("iframe")?.contentDocument;
+			const shown = doc?.querySelector("aside");
+			return [
+				shown,
+				shown?.shadowRoot?.querySelector("i"),
+				doc?.querySelector("p"),
+			].map((node) =>
+				node
+					? Number(Number(getComputedStyle(node).opacity).toFixed(2))
+					: undefined
+			);
+		};
+		const result = [read(2250), read(4500), read(6100), read(2250)];
+		player.destroy();
+		return result;
+	});
+	expect(opacities).toEqual([
+		[0.25, 0.25, 1],
+		[1, 1, 0.5],
+		[1, 1, 1],
+		[0.25, 0.25, 1],
+	]);
+});
+
+test("a click leaves no keyboard focus ring", async ({ page }) => {
+	await loadApp(page);
+	await page.evaluate(() => {
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+		});
+	});
+	await page.locator("button").click();
+	await page.waitForTimeout(100);
+	const rings = await page.evaluate(() => {
+		window.checkoutRecorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const events = window.checkoutEvents;
+		const play = (shown: ReplayEvent[]) => {
+			const player = window.replayApp.createPlayer({ root, events: shown });
+			player.seek(player.duration);
+			const button = root
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("button");
+			const ring = [
+				button?.matches(":focus"),
+				button?.matches(":focus-visible"),
+			];
+			player.destroy();
+			return ring;
+		};
+		const tabbed = events.filter(
+			(event) =>
+				event.type !== 3 || event.data.source !== 2 || event.data.type === 5
+		);
+		return {
+			clicked: play(events),
+			tabbed: play(tabbed),
+			live: document.querySelector("button")?.matches(":focus-visible"),
+		};
+	});
+	expect(rings.clicked).toEqual([rings.tabbed[0], rings.live]);
+	expect(rings.tabbed[1]).toBe(rings.tabbed[0]);
+});
+
 test("rewinding through idle time preserves the page until an edit is crossed", async ({
 	page,
 }) => {
@@ -2903,6 +2999,261 @@ test("typed dates and component state stay private while loading markers keep th
 	expect(result.repeated).toBe(0);
 	expect(result.card).toEqual(["new", "90px"]);
 	expect(result.loading).toBe("none");
+});
+
+test("a hidden value keeps its look once a stylesheet names it, and other values stay hidden", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			`<style>[data-mode="night"]{color:rgb(1,2,3)} [data-mode=later]{color:rgb(4,5,6)} [data-tags~="hot"]{width:91px} [data-view^="grid-"]{height:33px} plan-card[tier="gold"]{display:block;width:77px}</style>
+			<p id="mode" data-mode="night" data-owner="ada@example.test">Mode</p>
+			<div id="parts" data-tags="secret hot" data-view="grid-secret">Parts</div>
+			<plan-card tier="gold" account="acct-secret"></plan-card>
+			<b id="late" data-step="second">Late</b>`
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const root = document.createElement("div");
+		const shown = () => {
+			const player = window.replayApp.createPlayer({ root, events });
+			player.seek(player.duration);
+			const replay = root.querySelector("iframe")?.contentDocument;
+			const style = (selector: string) => {
+				const element = replay?.querySelector(selector);
+				return element && replay?.defaultView?.getComputedStyle(element);
+			};
+			const result = {
+				mode: style("#mode")?.color,
+				width: style("#parts")?.width,
+				height: style("#parts")?.height,
+				plan: style("plan-card")?.width,
+				late: style("#late")?.color,
+			};
+			player.destroy();
+			return result;
+		};
+		document.querySelector("#mode")?.setAttribute("data-mode", "later");
+		await Promise.resolve();
+		const late = document.createElement("style");
+		late.textContent = '[data-step="second"]{color:rgb(7,8,9)}';
+		document.head.append(late);
+		await Promise.resolve();
+		const adopted = new CSSStyleSheet();
+		adopted.replaceSync('[data-owner="nobody"]{color:red}');
+		document.adoptedStyleSheets = [adopted];
+		recorder.stop();
+		root.setAttribute("data-replay-block", "");
+		document.body.append(root);
+		return { shown: shown(), data: JSON.stringify(events) };
+	});
+	expect(result.shown).toEqual({
+		mode: "rgb(4, 5, 6)",
+		width: "91px",
+		height: "33px",
+		plan: "77px",
+		late: "rgb(7, 8, 9)",
+	});
+	expect(result.data).not.toMatch(/ada@|acct-secret|secret hot|grid-secret/);
+});
+
+test("a stylesheet adopted after the snapshot shows the values it names", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const color = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			`<section id="host" data-panel="billing">Panel</section>`
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync('[data-panel="billing"]{color:rgb(9,8,7)}');
+		document.adoptedStyleSheets = [sheet];
+		await new Promise((resolve) => setTimeout(resolve));
+		recorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		player.seek(player.duration);
+		const replay = root.querySelector("iframe")?.contentDocument;
+		const host = replay?.querySelector("#host");
+		return host && replay?.defaultView?.getComputedStyle(host).color;
+	});
+	expect(color).toBe("rgb(9, 8, 7)");
+});
+
+test("a dark page stays dark, and other meta tags are left out", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.head.insertAdjacentHTML(
+			"beforeend",
+			`<meta name="color-scheme" content="dark"><meta name="author" content="private-author">`
+		);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		await Promise.resolve();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const canvasText = (doc: Document) => {
+			const probe = doc.createElement("i");
+			probe.style.color = "CanvasText";
+			doc.body.append(probe);
+			const color = doc.defaultView?.getComputedStyle(probe).color;
+			probe.remove();
+			return color;
+		};
+		const play = () => {
+			const player = window.replayApp.createPlayer({ root, events });
+			player.seek(player.duration);
+			const replay = root.querySelector("iframe")?.contentDocument;
+			const color = replay && canvasText(replay);
+			player.destroy();
+			return color;
+		};
+		const live = canvasText(document);
+		const dark = play();
+		document
+			.querySelector('meta[name="color-scheme"]')
+			?.setAttribute("content", "light");
+		recorder.stop();
+		return { live, dark, light: play(), data: JSON.stringify(events) };
+	});
+	expect(result.dark).toBe(result.live);
+	expect(result.dark).not.toBe(result.light);
+	expect(result.data).not.toContain("private-author");
+});
+
+test("responsive pictures replay the source the browser chose", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.route("**/pictures/**", (route) =>
+		route.fulfill({
+			contentType: "image/svg+xml",
+			body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>',
+		})
+	);
+	const sources = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			`<picture><source srcset="/pictures/wide.svg"><img id="chosen" src="/pictures/narrow.svg"></picture>
+			<img id="bare" srcset="/pictures/bare.svg 1x">
+			<img id="next" src="/_next/image/?url=%2Fpictures%2Fnext.svg&w=64">`
+		);
+		const image = (id: string) =>
+			document.querySelector<HTMLImageElement>(`#${id}`);
+		await Promise.all([image("chosen")?.decode(), image("bare")?.decode()]);
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const late = image("bare");
+		if (late) {
+			const loaded = new Promise<void>((resolve) =>
+				late.addEventListener("load", () => {
+					if (late.currentSrc.endsWith("later.svg")) {
+						resolve();
+					}
+				})
+			);
+			late.srcset = "/pictures/later.svg 1x";
+			await loaded;
+		}
+		recorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const player = window.replayApp.createPlayer({ root, events });
+		player.seek(player.duration);
+		const replay = root.querySelector("iframe")?.contentDocument;
+		return ["chosen", "bare", "next"].map(
+			(id) =>
+				new URL(
+					replay?.querySelector(`#${id}`)?.getAttribute("src") ?? "missing:",
+					location.href
+				).pathname
+		);
+	});
+	expect(sources).toEqual([
+		"/pictures/wide.svg",
+		"/pictures/later.svg",
+		"/pictures/next.svg",
+	]);
+});
+
+test("a page returns to its scroll position once late pictures give it room", async ({
+	page,
+}) => {
+	await loadApp(page);
+	let release = () => {};
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	await page.route("**/tall.svg*", async (route) => {
+		if (route.request().url().endsWith("?late")) {
+			await held;
+		}
+		await route.fulfill({
+			contentType: "image/svg+xml",
+			headers: { "Cache-Control": "no-store" },
+			body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4000"/>',
+		});
+	});
+	await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			'<div id="list" style="height:200px;overflow:auto"><img src="/tall.svg"></div><img src="/tall.svg">'
+		);
+		await Promise.all([...document.images].map((image) => image.decode()));
+		const list = document.querySelector("#list");
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		list?.scrollTo(0, 900);
+		window.scrollTo(0, 1500);
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		recorder.stop();
+		for (const event of events) {
+			const json = JSON.stringify(event).replaceAll(
+				"/tall.svg",
+				"/tall.svg?late"
+			);
+			Object.assign(event, JSON.parse(json));
+		}
+		const root = document.createElement("div");
+		root.id = "late";
+		document.body.prepend(root);
+		const player = window.replayApp.createPlayer({
+			root,
+			events,
+			contentSecurityPolicy:
+				"default-src 'none'; style-src 'unsafe-inline'; img-src *",
+		});
+		player.seek(player.duration);
+	});
+	const offsets = () =>
+		page.evaluate(() => {
+			const view = document.querySelector<HTMLIFrameElement>("#late iframe");
+			return [
+				view?.contentDocument?.querySelector("#list")?.scrollTop,
+				view?.contentWindow?.scrollY,
+			];
+		});
+	expect(await offsets()).not.toEqual([900, 1500]);
+	release();
+	await expect.poll(offsets).toEqual([900, 1500]);
 });
 
 test("popovers replay open and closed, in snapshots, edits, shadow roots and rewinds", async ({
