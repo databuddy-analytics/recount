@@ -56,6 +56,9 @@ export interface RenderOptions {
 	contentSecurityPolicy?: string;
 }
 
+/** Seconds a playing video may be off before it is moved, which makes it stutter. */
+const MEDIA_DRIFT = 0.3;
+const SHOWS_SOURCE = new Set(["img", "video", "source"]);
 const STRICT_POLICY =
 	"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 export function createReplayRenderer(
@@ -105,6 +108,7 @@ export function createReplayRenderer(
 	const inserted = new WeakMap<Node, number>();
 	const restyled = new WeakMap<Node, number>();
 	let pageStart = 0;
+	let lastPaint = 0;
 	let pointerInput = false;
 	let timestamp = 0;
 	let ripple: Animation | undefined;
@@ -161,6 +165,7 @@ export function createReplayRenderer(
 		for (const sheet of playbackSheets.values()) {
 			sheet.replaceSync(playbackStyles());
 		}
+		followAllMedia();
 	}
 
 	function adoptSheets(
@@ -201,6 +206,7 @@ export function createReplayRenderer(
 		root.head.append(policy);
 		secured.add(root);
 		root.addEventListener("load", restoreScrolls, true);
+		root.addEventListener("loadedmetadata", followAllMedia, true);
 		root.fonts?.addEventListener("loadingdone", restoreScrolls);
 	}
 
@@ -343,6 +349,8 @@ export function createReplayRenderer(
 			key.startsWith("rr_") ||
 			key === "sandbox" ||
 			key === "autofocus" ||
+			key === "autoplay" ||
+			key === "crossorigin" ||
 			key === "action" ||
 			key === "formaction" ||
 			key === "is" ||
@@ -350,7 +358,7 @@ export function createReplayRenderer(
 		) {
 			return;
 		}
-		if (key === "src" && el.localName !== "img") {
+		if (key === "src" && !SHOWS_SOURCE.has(el.localName)) {
 			return;
 		}
 		if (
@@ -968,6 +976,7 @@ export function createReplayRenderer(
 					el.currentTime = time;
 					if (change.type === MEDIA_PAUSE) {
 						playing.delete(change.id);
+						el.pause();
 					} else if (previous || change.type === MEDIA_PLAY) {
 						playing.set(change.id, { element: el, at: timestamp, time });
 					}
@@ -1158,10 +1167,40 @@ export function createReplayRenderer(
 		return state.time + ((now - state.at) * state.element.playbackRate) / 1000;
 	}
 
-	function paint(now: number) {
-		for (const state of playing.values()) {
-			state.element.currentTime = mediaTime(state, now);
+	/** A playing video runs by itself. Moving it on every frame would reload it on every frame. */
+	function followMedia(state: PlayingMedia, now: number) {
+		const { element } = state;
+		let time = mediaTime(state, now);
+		if (element.duration > 0) {
+			time = element.loop
+				? time % element.duration
+				: Math.min(time, element.duration);
 		}
+		const { readyState, seekable } = element;
+		// A server that can't send part of a file leaves its video with nowhere to move to.
+		const canMove = !readyState || (seekable.length > 0 && seekable.end(0) > 0);
+		if (
+			canMove &&
+			Math.abs(element.currentTime - time) > (paused ? 0 : MEDIA_DRIFT)
+		) {
+			element.currentTime = time;
+		}
+		if (paused) {
+			element.pause();
+		} else if (element.paused && !element.ended) {
+			element.play().catch(() => undefined);
+		}
+	}
+
+	function followAllMedia() {
+		for (const state of playing.values()) {
+			followMedia(state, lastPaint);
+		}
+	}
+
+	function paint(now: number) {
+		lastPaint = now;
+		followAllMedia();
 		for (const el of changedStyles) {
 			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
 		}

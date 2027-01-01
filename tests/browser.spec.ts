@@ -1171,6 +1171,104 @@ test("a seek lands on a menu that has faded in, and partway through one that has
 	]);
 });
 
+test("a looping video plays by itself, lands in the right loop after a seek and stops with the player", async ({
+	page,
+}) => {
+	await loadApp(page);
+	// Two seconds of 16 by 16 pixels.
+	const clip =
+		"GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAALpEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEyTbuMU6uEHFO7a1OsggLB7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDFXQYxMYXZmNjMuMS4xMDFEiYhAn0AAAAAAABZUrmvXrgEAAAAAAABO14EBc8WISjUy2XOO03ucgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QO5rKA4JCwgRC6gRCagQJVsIRVuYEBVe6BAOwBAAAAAAAAAgAAElTDZ/pzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYzLjEuMTAxc3PVY8CLY8WISjUy2XOO03tnyKBFo4dFTkNPREVSRIeTTGF2YzYzLjEuMTAxIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDIuMDAwMDAwMDAwAB9DtnVBCueBAKO9gQAAgPACAJ0BKhAAEAAARwiFhYiFhIgCAgJ1qgP4A/oCDU0YAP79bvP/45k3MMT/jm3/8WE8DijI//FRAKOVgQD6ALEBAAEQEAAYABhYL/QACAAAo5WBAfQAsQEAARAQABgAGFgv9AAIAACjlYEC7gCxAQABEBAAGAAYWC/0AAgAAKO8gQPogLACAJ0BKhAAEAAARwiFhYiFhIgCAgJ1qgP4Agz9KAD+/00S//xYV/FhX8WFf/FhX/z8zu3F/OYAo5WBBOIAsQEAARAQABgAGFgv9AAIAACjlYEF3ACxAQABEBAAGAAYWC/0AAgAAKOVgQbWALEBAAEQEAAYABhYL/QACAAAHFO7a6O7j7OBALeK94EB8YIBsfCBA7uQs4ID6LeK94EB8YIBsfCBhw==";
+	const file = Buffer.from(clip, "base64");
+	await page.route("**/clip.webm", (route) => {
+		const range = route
+			.request()
+			.headers()
+			.range?.match(/=(\d+)-(\d*)/);
+		const from = Number(range?.[1] ?? 0);
+		const to = Math.min(Number(range?.[2] || file.length), file.length - 1);
+		return route.fulfill({
+			body: file.subarray(from, to + 1),
+			contentType: "video/webm",
+			headers: {
+				"Accept-Ranges": "bytes",
+				"Content-Range": `bytes ${from}-${to}/${file.length}`,
+			},
+			status: 206,
+		});
+	});
+	const plays = await page.evaluate(() => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			'<video id="clip" src="/clip.webm" muted loop autoplay></video>'
+		);
+		const events: ReplayEvent[] = [];
+		window.replayApp.record({ emit: (event) => events.push(event) }).stop();
+		document.querySelector("#clip")?.remove();
+		const json = JSON.stringify(events).replace(
+			'"autoplay":',
+			'"rr_mediaState":"played","rr_mediaLoop":true,"autoplay":'
+		);
+		const shown: ReplayEvent[] = JSON.parse(json);
+		for (const event of shown) {
+			event.timestamp = 0;
+		}
+		shown.push({ type: 5, timestamp: 9000, data: { tag: "end", payload: 0 } });
+		window.checkoutPlayer = window.replayApp.createPlayer({
+			root: document.body,
+			events: shown,
+			contentSecurityPolicy: "default-src 'none'; media-src *",
+		});
+		window.checkoutPlayer.seek(5500);
+		return document.createElement("video").canPlayType("video/webm");
+	});
+	test.skip(!plays, "this browser build has no WebM");
+	const read = () =>
+		page.evaluate(() => {
+			const video = document
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("video");
+			return {
+				paused: video?.paused,
+				ready: (video?.readyState ?? 0) > 1,
+				time: Number(video?.currentTime.toFixed(1)),
+			};
+		});
+	await expect
+		.poll(async () => {
+			await page.evaluate(() => window.checkoutPlayer.seek(5500));
+			return read();
+		})
+		.toEqual({ paused: true, ready: true, time: 1.5 });
+	const moves = await page.evaluate(async () => {
+		const video = document
+			.querySelector("iframe")
+			?.contentDocument?.querySelector("video");
+		if (!video) {
+			throw new Error("Missing video");
+		}
+		const time = Object.getOwnPropertyDescriptor(
+			HTMLMediaElement.prototype,
+			"currentTime"
+		);
+		let set = 0;
+		Object.defineProperty(video, "currentTime", {
+			get: () => time?.get?.call(video),
+			set(value) {
+				set++;
+				time?.set?.call(video, value);
+			},
+		});
+		window.checkoutPlayer.play(4000);
+		await new Promise((resolve) => setTimeout(resolve, 1200));
+		const running = !video.paused;
+		window.checkoutPlayer.pause();
+		return { running, set };
+	});
+	expect(moves.running).toBe(true);
+	expect(moves.set).toBeLessThan(8);
+	expect((await read()).paused).toBe(true);
+});
+
 test("a click leaves no keyboard focus ring", async ({ page }) => {
 	await loadApp(page);
 	await page.evaluate(() => {
