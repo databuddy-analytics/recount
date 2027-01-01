@@ -93,15 +93,15 @@
     }
   },
   "devDependencies": {
-    "@playwright/test": "1.64.1",
+    "@playwright/test": "1.66.1",
     "@sinclair/typebox": "^0.34.52",
-    "@types/bun": "1.4.5",
-    "ajv": "8.20.0",
-    "oxfmt": "0.81.0",
-    "oxlint": "1.96.0",
+    "@types/bun": "1.5.0",
+    "ajv": "8.21.0",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
     "rrweb-record-baseline": "npm:@rrweb/record@2.4.0",
     "rrweb-replay-baseline": "npm:@rrweb/replay@2.4.0",
-    "tsdown": "0.23.4",
-    "typescript": "7.0.2"
+    "tsdown": "0.23.13",
+    "typescript": "7.1.2"
   }
 }
