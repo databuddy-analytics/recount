@@ -261,6 +261,16 @@ function importedRules(
 	const { styleSheet, media, supportsText, layerName } = rule;
 	const text = styleSheet && sheetText(styleSheet, maskPath);
 	const query = cleanStyleUrls(media.mediaText || "all", maskPath, base);
+	if (styleSheet && text === undefined) {
+		// Another site's stylesheet can't be read, so the player may load it itself.
+		const layer = layerName == null ? "" : ` layer(${layerName})`;
+		const supports = supportsText ? ` supports(${supportsText})` : "";
+		return cleanStyleUrls(
+			`@import url(${JSON.stringify(rule.href)})${layer.replace("()", "")}${supports} ${query};`,
+			maskPath,
+			base
+		);
+	}
 	let css = `@media ${query}{${text ?? ""}}`;
 	if (supportsText) {
 		const condition = cleanStyleUrls(supportsText, maskPath, base);
@@ -278,11 +288,16 @@ export function rules(
 ): string[] | undefined {
 	try {
 		const base = sheet.href ?? sheet.ownerNode?.baseURI;
-		return [...sheet.cssRules].map((item) =>
-			isImportRule(item)
+		const imports: string[] = [];
+		const others: string[] = [];
+		for (const item of sheet.cssRules) {
+			const css = isImportRule(item)
 				? importedRules(item, maskPath, base)
-				: cleanStyleUrls(item.cssText, maskPath, base)
-		);
+				: cleanStyleUrls(item.cssText, maskPath, base);
+			// Browsers ignore an import that comes after other rules.
+			(css.startsWith("@import") ? imports : others).push(css);
+		}
+		return [...imports, ...others];
 	} catch {
 		return undefined;
 	}

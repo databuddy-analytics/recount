@@ -3100,6 +3100,57 @@ test("a visible sibling cannot expose a control blocked during a pause", async (
 	expect(changes).toEqual(["visible"]);
 });
 
+test("an imported stylesheet from another site is loaded by the player", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.route("https://fonts.googleapis.com/**", (route) =>
+		route.fulfill({
+			contentType: "text/css",
+			body: route.request().url().endsWith("?family=Demo&display=swap")
+				? "p { color: rgb(1, 2, 3) }"
+				: "",
+		})
+	);
+	await page.route("https://shop.example.test/css/**", (route) =>
+		route.fulfill({ contentType: "text/css", body: "p { margin: 7px }" })
+	);
+	const result = await page.evaluate(async () => {
+		const style = document.createElement("style");
+		style.textContent = `@import "/css/own.css"; @import url("https://fonts.googleapis.com/css2?family=Demo&display=swap&key=private-key") screen; p { padding: 5px }`;
+		const loaded = new Promise((resolve) => {
+			style.onload = resolve;
+		});
+		document.head.append(style);
+		await loaded;
+		document.body.insertAdjacentHTML("beforeend", "<p>Text</p>");
+		const events: ReplayEvent[] = [];
+		window.replayApp.record({ emit: (event) => events.push(event) }).stop();
+		const stage = document.createElement("div");
+		document.body.append(stage);
+		const player = window.replayApp.createPlayer({
+			root: stage,
+			events,
+			contentSecurityPolicy:
+				"default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com",
+		});
+		player.seek(player.duration);
+		const read = () => {
+			const p = stage
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("p");
+			const look = p && p.ownerDocument.defaultView?.getComputedStyle(p);
+			return [look?.color, look?.marginTop, look?.paddingTop];
+		};
+		for (let i = 0; i < 40 && read()[0] !== "rgb(1, 2, 3)"; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		return { look: read(), data: JSON.stringify(events) };
+	});
+	expect(result.look).toEqual(["rgb(1, 2, 3)", "7px", "5px"]);
+	expect(result.data).not.toContain("private-key");
+});
+
 test("nested imports and late stylesheets replay offline in documents and shadows", async ({
 	page,
 }) => {
