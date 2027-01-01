@@ -351,6 +351,7 @@ Both recorders support `active` for consent checks. Call `stop()` to drain pendi
 | Display values | Progress bars, meters and numbered list items retain their numeric values outside private regions. `maskDisplayValues: true` masks these values and strips fragments from SVG `href` changes. Local SVG references in snapshots are preserved. |
 | Fields | Typed values are never read. Filled fields and text in editable areas all show the same mask, whatever its length. Checked state can remain visible. Number inputs display the mask as a placeholder during playback. Dropdown choices are omitted. Use `recordInputs: false` to omit field state. |
 | URLs | Credentials, query strings and fragments are stripped. `/_next/image` and `/_vercel/image` addresses become the source image's address. Google Fonts links keep `family` and `display`. Use `maskPath` for identifiers in paths. |
+| Device settings | A recording notes whether the visitor prefers a dark page or less motion, and whether they use a mouse or touch, so the page replays in the look they had. |
 | Labels and metadata | Labels are copied verbatim. Titles, `aria-label`, `aria-valuenow`, `download` and most `data-*` values are masked. A `data-*` or custom element value that a stylesheet names in a selector is shown, because the stylesheet already records it. Framework attributes such as `wire:snapshot` and `x-data`, and custom element attributes other than common styling ones, keep only their names. CSS, classes, IDs and other attributes can contain private data. Inspect a test recording before collecting sessions. |
 
 ### Save and load
@@ -387,6 +388,7 @@ To inspect an action, call `player.seek(action.offsetMs)` then `player.getNode(a
 
 - The scriptless iframe blocks remote resources. External images, fonts and styles may be missing. It supports open shadow trees, dialogs, popovers and hover styles. Autocomplete is disabled. Treat recorded content as untrusted.
 - Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking does not reconstruct an animation's exact progress.
+- Safari draws a play or pause button over every video in playback, because the player runs no scripts.
 - Canvases replay empty unless you pass `canvas: recordCanvases()` from `@databuddy/replay/canvas` to `record`. It records small pictures of the unmasked canvases on screen: one a second after the visitor does something, then half as often each time, down to one every 16 seconds. A canvas that holds pictures from another site can't be read. A chart or drawing can show private data, so look at a test recording first.
 - Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
 - Media controls and elapsed time replay offline and muted. Loop boundaries can drift without a known duration.
