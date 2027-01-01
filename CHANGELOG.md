@@ -15,6 +15,7 @@
 - Add `recordCanvases()` in `@databuddy/replay/canvas`, which records small pictures of canvases. It is off unless you pass it.
 - Replay a page in the light or dark look its visitor had. Recordings now note whether the visitor prefers dark, prefers less motion, and uses a mouse or touch, and playback answers the page's stylesheets with that. Before, the viewer's own device decided, so a dark page replayed light and a phone page got its mouse styles. A visitor who switches while recorded switches in the replay. Older recordings play as before.
 - Give canvases their size in playback. A page without scripts draws a canvas at zero size, which moved everything after it.
+- Keep the empty box of a blocked element where the element was. Its margins were lost, and a blocked chat button pinned to a corner took up room in the page.
 - Leave a clear space for an image that isn't recorded, instead of the browser's broken picture.
 - Hide the controls browsers draw on videos that never had any, and the keyboard focus ring after a click.
 

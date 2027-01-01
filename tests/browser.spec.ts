@@ -1172,6 +1172,52 @@ test("a seek lands on a menu that has faded in, and partway through one that has
 	]);
 });
 
+test("the page around a blocked element doesn't move", async ({ page }) => {
+	await loadApp(page);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML = `<style>
+				.card { margin: 16px 8px 24px; padding: 10px; width: 50% }
+				.chat { position: fixed; right: 12px; bottom: 20px; width: 60px; height: 60px }
+				.tag { margin-left: 30px }
+				.hidden { display: none }
+			</style>
+			<p>before</p><div class="card" data-replay-block>private card</div>
+			<div class="chat" data-replay-block>private chat</div>
+			<p>one <span class="tag" data-replay-block>private tag</span> <b>two</b></p>
+			<div class="hidden" data-replay-block>private menu</div><footer>after</footer>`;
+		const events: ReplayEvent[] = [];
+		window.replayApp
+			.record({ emit: (event) => events.push(event), maskText: false })
+			.stop();
+		const places = (doc: Document | null | undefined) =>
+			["footer", "b", "p + div"].map((selector) => {
+				const rect = doc?.querySelector(selector)?.getBoundingClientRect();
+				return [Math.round(rect?.left ?? -1), Math.round(rect?.top ?? -1)];
+			});
+		const live = places(document);
+		const chat = document.querySelector(".chat")?.getBoundingClientRect();
+		const stage = document.createElement("div");
+		stage.style.cssText = "position:absolute;left:0;top:0";
+		document.body.append(stage);
+		const player = window.replayApp.createPlayer({ root: stage, events });
+		player.seek(player.duration);
+		const replay = stage.querySelector("iframe")?.contentDocument;
+		const replayed = replay
+			?.querySelectorAll("body > div")[1]
+			?.getBoundingClientRect();
+		return {
+			live,
+			played: places(replay),
+			chat: [chat?.left, chat?.top, chat?.width],
+			chatPlayed: [replayed?.left, replayed?.top, replayed?.width],
+			data: JSON.stringify(events),
+		};
+	});
+	expect(result.played).toEqual(result.live);
+	expect(result.chatPlayed).toEqual(result.chat);
+	expect(result.data).not.toContain("private ");
+});
+
 test("a video that waits for its data is recorded again when it moves", async ({
 	page,
 }) => {

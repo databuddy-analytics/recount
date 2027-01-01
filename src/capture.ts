@@ -218,6 +218,29 @@ const VISITOR_MEDIA = [
 	"(any-pointer:coarse)",
 ];
 
+/** Keeps the empty box of a blocked element where the element was, so the page around it doesn't move. */
+function placeholderStyle(node: Element) {
+	const style = node.ownerDocument.defaultView?.getComputedStyle(node);
+	if (!style || style.display === "none") {
+		return;
+	}
+	const rules = ["box-sizing:border-box"];
+	if (style.display.startsWith("inline")) {
+		// An empty box has no text line of its own to sit on.
+		const align = style.display === "inline" ? "top" : "middle";
+		rules.push(
+			`display:inline-block;vertical-align:${style.verticalAlign === "baseline" ? align : style.verticalAlign}`
+		);
+	}
+	for (const name of ["float", "margin", "position", "inset", "grid-area"]) {
+		const value = style.getPropertyValue(name);
+		if (value && !/^(?:0px|auto|none|static)$/.test(value)) {
+			rules.push(`${name}:${value}`);
+		}
+	}
+	return rules.length > 1 ? rules.join(";") : undefined;
+}
+
 const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
 
 export function isStyleElement(
@@ -746,6 +769,10 @@ function observeDocument(
 			const rect = elementMethods.getBoundingClientRect.call(node);
 			attrs.rr_width = `${rect.width}px`;
 			attrs.rr_height = `${rect.height}px`;
+			const place = placeholderStyle(node);
+			if (place) {
+				attrs.style = place;
+			}
 			return result;
 		}
 		if (node.namespaceURI === "http://www.w3.org/2000/svg") {
