@@ -1271,6 +1271,13 @@ export function createReplayRenderer(
 					effect.target
 				) {
 					animation.currentTime = Math.max(0, now - startOf(effect.target));
+				} else if (
+					timeline &&
+					timeline !== owner.timeline &&
+					animation.playState === "paused"
+				) {
+					// Scrolling moves it, not time, so pausing playback must not hold it where it began.
+					animation.play();
 				}
 			}
 		}

@@ -1172,6 +1172,46 @@ test("a seek lands on a menu that has faded in, and partway through one that has
 	]);
 });
 
+test("sections revealed by scrolling show while playback is paused", async ({
+	page,
+}) => {
+	await loadApp(page);
+	test.skip(
+		!(await page.evaluate(() => CSS.supports("animation-timeline: view()"))),
+		"this browser has no scroll-driven animations"
+	);
+	const result = await page.evaluate(async () => {
+		document.body.innerHTML = `<style>
+				@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }
+				div { height: 1500px }
+				section { height: 100px; animation: reveal linear both; animation-timeline: view(); animation-range: entry 0% entry 100% }
+			</style><div></div><section></section><div></div>`;
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		scrollTo(0, 1300);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		recorder.stop();
+		const stage = document.createElement("main");
+		document.body.append(stage);
+		const player = window.replayApp.createPlayer({ root: stage, events });
+		const opacity = async (time: number) => {
+			player.seek(time);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const section = stage
+				.querySelector("iframe")
+				?.contentDocument?.querySelector("section");
+			return (
+				section &&
+				section.ownerDocument.defaultView?.getComputedStyle(section).opacity
+			);
+		};
+		return [await opacity(0), await opacity(player.duration), await opacity(0)];
+	});
+	expect(result).toEqual(["0", "1", "0"]);
+});
+
 test("the page around a blocked element doesn't move", async ({ page }) => {
 	await loadApp(page);
 	const result = await page.evaluate(async () => {

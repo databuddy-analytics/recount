@@ -8,7 +8,7 @@
 - Recognize `/_next/image/` and `/_vercel/image/` addresses that end in a slash.
 - Record `<meta name="color-scheme">`, so a dark page replays dark. Other `meta` elements are still left out.
 - Return to the recorded scroll position once late pictures, styles and fonts make the page long enough.
-- After a seek, show entrance animations as far along as they were at that moment, so menus, drawers and sections that had faded in are no longer invisible. Animations driven by scrolling are left alone.
+- After a seek, show entrance animations as far along as they were at that moment, so menus, drawers and sections that had faded in are no longer invisible. Animations driven by scrolling follow the recorded scroll position while playback is paused, so sections that appear as the page scrolls are no longer blank.
 - Play recorded videos when `contentSecurityPolicy` allows their address. They run by themselves, loop, and stop with the player. Before, a video never loaded and only its poster showed.
 - Record when a video starts to move, not only when it was told to play. On a slow connection the replay ran ahead of what the visitor saw.
 - Load pictures and videos marked `crossorigin` from servers that only answer the original site.
