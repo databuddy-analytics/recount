@@ -25,7 +25,7 @@ export interface CanvasOptions {
 	quality?: number;
 }
 
-/** An empty picture never encodes to more characters than this. */
+/** A picture of one color never encodes to more characters than this. */
 const SMALL = 4000;
 const INPUTS = ["pointerdown", "keydown", "wheel", "touchmove"];
 
@@ -42,10 +42,26 @@ function onScreen(element: HTMLCanvasElement) {
 	);
 }
 
-function isEmpty(context: CanvasRenderingContext2D) {
+const EMPTY = 0;
+const BLACK = 0xff_00_00_00;
+
+/** The one color every pixel has. */
+function onlyColor(context: CanvasRenderingContext2D) {
 	const { height, width } = context.canvas;
 	const { data } = context.getImageData(0, 0, width, height);
-	return new Uint32Array(data.buffer).every((pixel) => pixel === 0);
+	const pixels = new Uint32Array(data.buffer);
+	const [first] = pixels;
+	return pixels.every((pixel) => pixel === first) ? first : undefined;
+}
+
+/** Ask only about a canvas that has drawn: asking a fresh one would decide what it can draw. */
+function keepsItsPixels(element: HTMLCanvasElement) {
+	try {
+		return element.getContext("2d") !== null;
+	} catch {
+		// A worker draws it.
+		return true;
+	}
 }
 
 /** Records small pictures of the canvases on screen, often while the visitor is active and rarely otherwise. */
@@ -83,11 +99,15 @@ export function recordCanvases({
 							if (signal.aborted || sent.get(element) === data) {
 								return;
 							}
-							// A WebGL canvas reads as empty unless it drew in this very frame, which says nothing about what it shows.
+							const color =
+								data.length < SMALL ? onlyColor(context) : undefined;
+							if (color === EMPTY && !sent.has(element)) {
+								return;
+							}
+							// A WebGL canvas reads as empty or black unless it drew in this very frame, which says nothing about what it shows.
 							if (
-								data.length < SMALL &&
-								!(sent.has(element) && element.getContext("2d")) &&
-								isEmpty(context)
+								(color === EMPTY || color === BLACK) &&
+								!keepsItsPixels(element)
 							) {
 								return;
 							}

@@ -1200,7 +1200,7 @@ test("a looping video plays by itself, lands in the right loop after a seek and 
 	const plays = await page.evaluate(() => {
 		document.body.insertAdjacentHTML(
 			"beforeend",
-			'<video id="clip" src="/clip.webm" muted loop autoplay></video>'
+			'<video id="clip" src="/clip.webm" muted loop autoplay preload="none"></video>'
 		);
 		const events: ReplayEvent[] = [];
 		window.replayApp.record({ emit: (event) => events.push(event) }).stop();
@@ -1283,7 +1283,7 @@ test("canvases replay as pictures, except masked, blocked and unreadable ones", 
 	await page.evaluate(async () => {
 		document.body.insertAdjacentHTML(
 			"afterbegin",
-			`<div data-replay-unmask><canvas id="drawing"></canvas><canvas id="scene"></canvas><canvas id="foreign"></canvas>
+			`<div data-replay-unmask><canvas id="drawing"></canvas><canvas id="scene"></canvas><canvas id="opaque"></canvas><canvas id="foreign"></canvas>
 			<p class="rr-mask"><canvas id="masked"></canvas></p><p data-replay-block><canvas id="blocked"></canvas></p></div>`
 		);
 		const find = (id: string) => {
@@ -1310,12 +1310,17 @@ test("canvases replay as pictures, except masked, blocked and unreadable ones", 
 		image.src = "https://other.example.test/dot.svg";
 		await image.decode();
 		find("foreign").getContext("2d")?.drawImage(image, 0, 0);
-		const scene = find("scene").getContext("webgl");
-		let sceneIsStill = false;
+		const scenes = [
+			find("scene").getContext("webgl"),
+			find("opaque").getContext("webgl", { alpha: false }),
+		];
+		let still = false;
 		const draw = () => {
-			scene?.clearColor(0, 1, 0, 1);
-			scene?.clear(scene.COLOR_BUFFER_BIT);
-			if (!sceneIsStill) {
+			for (const scene of scenes) {
+				scene?.clearColor(0, 1, 0, 1);
+				scene?.clear(scene.COLOR_BUFFER_BIT);
+			}
+			if (!still) {
 				requestAnimationFrame(draw);
 			}
 		};
@@ -1326,48 +1331,70 @@ test("canvases replay as pictures, except masked, blocked and unreadable ones", 
 			canvas: window.recordCanvases({ every: 200 }),
 		});
 		await new Promise((resolve) => setTimeout(resolve, 500));
-		sceneIsStill = true;
+		still = true;
 		fill("drawing", "rgb(0,0,255)");
 	});
 	await page.locator("button").click();
 	await page.waitForTimeout(600);
-	const colors = await page.evaluate(async () => {
+	const recorded = await page.evaluate(() => {
 		window.checkoutRecorder.stop();
 		const root = document.createElement("div");
-		document.body.append(root);
+		document.body.replaceChildren(root);
 		const events = window.checkoutEvents;
-		const player = window.replayApp.createPlayer({ root, events });
-		const read = async (at: number) => {
-			player.seek(at);
-			await new Promise((resolve) => setTimeout(resolve, 200));
-			const doc = root.querySelector("iframe")?.contentDocument;
-			return ["drawing", "scene", "foreign", "masked", "blocked"].map((id) => {
-				const pixel = doc
-					?.querySelector<HTMLCanvasElement>(`#${id}`)
-					?.getContext("2d")
-					?.getImageData(700, 300, 1, 1).data;
-				return (
-					pixel && [...pixel].map((value) => Math.round(value / 255)).join("")
-				);
-			});
-		};
+		window.checkoutPlayer = window.replayApp.createPlayer({ root, events });
 		const pictures = events.filter((event) =>
 			JSON.stringify(event).includes("rr_dataURL")
 		);
-		const start = events[0]?.timestamp ?? 0;
+		// Firefox on a machine without a graphics card has no WebGL.
+		const drawsScene = !!document.createElement("canvas").getContext("webgl");
 		return {
-			early: await read((pictures[1]?.timestamp ?? 0) - start),
-			late: await read(player.duration),
+			drawsScene,
+			early:
+				(pictures[drawsScene ? 2 : 0]?.timestamp ?? 0) -
+				(events[0]?.timestamp ?? 0),
 			largest: Math.max(
 				...pictures.map((event) => JSON.stringify(event).length)
 			),
 		};
 	});
-	const empty = "0000";
-	expect(colors.early.slice(0, 4)).toEqual(["1001", "0101", empty, empty]);
-	expect(colors.late.slice(0, 4)).toEqual(["0011", "0101", empty, empty]);
-	expect(colors.late[4] ?? empty).toBe(empty);
-	expect(colors.largest).toBeLessThan(5000);
+	const frame = page.frameLocator("iframe");
+	const shown = async (id: string) => {
+		const shot = await frame.locator(`#${id}`).screenshot();
+		return await page.evaluate(
+			async (source) => {
+				const image = new Image();
+				image.src = source;
+				await image.decode();
+				const context = document.createElement("canvas").getContext("2d");
+				context?.drawImage(image, 0, 0);
+				const pixel = context?.getImageData(70, 20, 1, 1).data;
+				return (
+					pixel && [...pixel].map((value) => Math.round(value / 255)).join("")
+				);
+			},
+			`data:image/png;base64,${shot.toString("base64")}`
+		);
+	};
+	const seek = (at?: number) =>
+		page.evaluate((to) => {
+			window.checkoutPlayer.seek(to ?? window.checkoutPlayer.duration);
+		}, at);
+	const empty = "1111";
+	const scene = recorded.drawsScene ? "0101" : empty;
+	await seek(recorded.early);
+	await expect.poll(() => shown("drawing")).toBe("1001");
+	await expect.poll(() => shown("scene")).toBe(scene);
+	await seek();
+	await expect.poll(() => shown("drawing")).toBe("0011");
+	expect(await shown("scene")).toBe(scene);
+	expect(await shown("opaque")).toBe(scene);
+	expect(await shown("foreign")).toBe(empty);
+	expect(await shown("masked")).toBe(empty);
+	expect(await frame.locator("#drawing").boundingBox()).toMatchObject({
+		width: 90,
+		height: 45,
+	});
+	expect(recorded.largest).toBeLessThan(5000);
 });
 
 test("a click leaves no keyboard focus ring", async ({ page }) => {
@@ -5271,22 +5298,38 @@ test.describe("rrweb 2.4.0 recordings", () => {
 			});
 			window.checkoutPlayer.seek(550);
 		}, fixtures.recordings["canvas-in-iframe"]);
+		const canvases = page
+			.frameLocator("iframe")
+			.frameLocator("iframe")
+			.locator("canvas");
 		await expect
-			.poll(() =>
-				page.evaluate(() => {
-					const frame = document
-						.querySelector("iframe")
-						?.contentDocument?.querySelector("iframe");
-					return Array.from(
-						frame?.contentDocument?.querySelectorAll("canvas") ?? [],
-						(canvas) =>
-							canvas
-								.getContext("2d")
-								?.getImageData(0, 0, 10, 10)
-								.data.some((byte) => byte !== 0)
-					);
-				})
-			)
+			.poll(async () => {
+				const shots = await Promise.all(
+					(await canvases.all()).map((canvas) => canvas.screenshot())
+				);
+				return await page.evaluate(
+					(sources) =>
+						Promise.all(
+							sources.map(async (source) => {
+								const image = new Image();
+								image.src = source;
+								await image.decode();
+								const context = document
+									.createElement("canvas")
+									.getContext("2d");
+								context?.drawImage(image, 0, 0);
+								const [first, ...rest] = new Uint32Array(
+									context?.getImageData(0, 0, 10, 10).data.buffer ??
+										new ArrayBuffer(0)
+								);
+								return rest.some((pixel) => pixel !== first);
+							})
+						),
+					shots.map(
+						(shot) => `data:image/png;base64,${shot.toString("base64")}`
+					)
+				);
+			})
 			.toEqual([false, true]);
 		await page.evaluate(() => window.checkoutPlayer.destroy());
 	});

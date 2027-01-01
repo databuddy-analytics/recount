@@ -106,6 +106,10 @@ export function createReplayRenderer(
 	const playing = new Map<number, PlayingMedia>();
 	const pictures = new WeakMap<HTMLCanvasElement, string>();
 	const undrawn = new Set<HTMLCanvasElement>();
+	const drawn = new WeakMap<
+		HTMLCanvasElement,
+		{ key: string; image: string }
+	>();
 	const roots = new Map<Node, Document | ShadowRoot>();
 	const inserted = new WeakMap<Node, number>();
 	const restyled = new WeakMap<Node, number>();
@@ -550,38 +554,56 @@ export function createReplayRenderer(
 	}
 
 	/** Drawn when the page is, so a seek past many pictures decodes only the last. */
-	function showPicture(el: Element, picture: unknown) {
+	function showCanvas(el: Element, picture?: unknown) {
 		const win = el.ownerDocument.defaultView;
+		if (!(win && el instanceof win.HTMLCanvasElement)) {
+			return;
+		}
 		if (
-			win &&
-			el instanceof win.HTMLCanvasElement &&
 			typeof picture === "string" &&
 			/^data:image\/(png|jpeg|webp);base64,/i.test(picture)
 		) {
 			pictures.set(el, picture);
-			undrawn.add(el);
 		}
+		undrawn.add(el);
 	}
 
-	function drawPictures() {
+	/** Without scripts a page gives its canvases no size and paints nothing in them, so each one shows an image of its size. */
+	function drawCanvases() {
 		for (const canvas of undrawn) {
+			const { height, width } = canvas;
 			const picture = pictures.get(canvas);
+			const key = `${width} ${height} ${picture}`;
+			const show = (image: string) =>
+				canvas.style.setProperty("content", image, "important");
+			const last = drawn.get(canvas);
+			if (last) {
+				// The page may have replaced the whole style attribute.
+				show(last.image);
+				if (last.key === key) {
+					continue;
+				}
+			}
+			const size = `width="${width}" height="${height}" preserveAspectRatio="none"`;
+			const source = `data:image/svg+xml,${encodeURIComponent(
+				`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" ${size}>${
+					picture ? `<image href="${picture}" ${size}/>` : ""
+				}</svg>`
+			)}`;
+			const finish = () => {
+				if (pictures.get(canvas) === picture) {
+					const image = `url("${source}")`;
+					drawn.set(canvas, { key, image });
+					show(image);
+				}
+			};
 			if (!picture) {
+				finish();
 				continue;
 			}
-			const image = canvas.ownerDocument.createElement("img");
-			image.src = picture;
-			image.decode().then(
-				() => {
-					if (pictures.get(canvas) === picture) {
-						const { height, width } = canvas;
-						const context = canvas.getContext("2d");
-						context?.clearRect(0, 0, width, height);
-						context?.drawImage(image, 0, 0, width, height);
-					}
-				},
-				() => undefined
-			);
+			const loading = canvas.ownerDocument.createElement("img");
+			loading.src = source;
+			loading.decode().then(finish, () => undefined);
 		}
 		undrawn.clear();
 	}
@@ -696,14 +718,14 @@ export function createReplayRenderer(
 							? attributes.rr_mediaCurrentTime
 							: 0;
 					if (time) {
-						el.currentTime = time;
+						moveMedia(el, time);
 					}
 					if (attributes.rr_mediaState === "played") {
 						playing.set(data.id, { element: el, at: timestamp, time });
 					}
 				}
 				if (tag === "canvas") {
-					showPicture(el, attributes.rr_dataURL);
+					showCanvas(el, attributes.rr_dataURL);
 				}
 				node = el;
 				break;
@@ -905,7 +927,7 @@ export function createReplayRenderer(
 					const el = getElement(id);
 					if (el) {
 						setAttributes(el, attributes);
-						showPicture(el, attributes.rr_dataURL);
+						showCanvas(el, attributes.rr_dataURL);
 						if (Object.keys(attributes).some((key) => key !== "style")) {
 							restyled.set(el, timestamp);
 						}
@@ -998,7 +1020,7 @@ export function createReplayRenderer(
 					const time =
 						change.currentTime ??
 						(previous ? mediaTime(previous, timestamp) : el.currentTime);
-					el.currentTime = time;
+					moveMedia(el, time);
 					if (change.type === MEDIA_PAUSE) {
 						playing.delete(change.id);
 						el.pause();
@@ -1189,6 +1211,14 @@ export function createReplayRenderer(
 		}
 	}
 
+	/** A video set to load nothing until it plays would show its poster when a paused recording moves through it. */
+	function moveMedia(element: HTMLMediaElement, time: number) {
+		if (time && element.preload !== "auto") {
+			element.preload = "auto";
+		}
+		element.currentTime = time;
+	}
+
 	function mediaTime(state: PlayingMedia, now: number) {
 		return state.time + ((now - state.at) * state.element.playbackRate) / 1000;
 	}
@@ -1209,7 +1239,7 @@ export function createReplayRenderer(
 			canMove &&
 			Math.abs(element.currentTime - time) > (paused ? 0 : MEDIA_DRIFT)
 		) {
-			element.currentTime = time;
+			moveMedia(element, time);
 		}
 		if (paused) {
 			element.pause();
@@ -1227,7 +1257,7 @@ export function createReplayRenderer(
 	function paint(now: number) {
 		lastPaint = now;
 		followAllMedia();
-		drawPictures();
+		drawCanvases();
 		for (const el of changedStyles) {
 			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
 		}
