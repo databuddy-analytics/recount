@@ -56,6 +56,9 @@ export interface RenderOptions {
 	contentSecurityPolicy?: string;
 }
 
+/** Stands in for an image that isn't recorded, which would otherwise look broken. */
+const CLEAR_IMAGE =
+	"data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /** Seconds a playing video may be off before it is moved, which makes it stutter. */
 const MEDIA_DRIFT = 0.3;
 const SHOWS_SOURCE = new Set(["img", "video", "source"]);
@@ -365,6 +368,10 @@ export function createReplayRenderer(
 			return;
 		}
 		if (key === "src" && !SHOWS_SOURCE.has(el.localName)) {
+			return;
+		}
+		if (key === "src" && value === "" && el.localName === "img") {
+			elementMethods.setAttribute.call(el, key, CLEAR_IMAGE);
 			return;
 		}
 		if (

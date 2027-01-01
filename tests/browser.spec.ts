@@ -1397,6 +1397,31 @@ test("canvases replay as pictures, except masked, blocked and unreadable ones", 
 	expect(recorded.largest).toBeLessThan(5000);
 });
 
+test("an image that isn't recorded leaves a clear space", async ({ page }) => {
+	await loadApp(page);
+	const image = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			'<img id="code" width="40" height="30" src="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27/%3E">'
+		);
+		const events: ReplayEvent[] = [];
+		window.replayApp.record({ emit: (event) => events.push(event) }).stop();
+		const root = document.createElement("div");
+		document.body.replaceChildren(root);
+		window.replayApp.createPlayer({ root, events }).seek(0);
+		const shown = root
+			.querySelector("iframe")
+			?.contentDocument?.querySelector<HTMLImageElement>("#code");
+		await shown?.decode();
+		return {
+			size: [shown?.offsetWidth, shown?.offsetHeight],
+			width: shown?.naturalWidth,
+			recorded: JSON.stringify(events).includes("data:image/svg"),
+		};
+	});
+	expect(image).toEqual({ size: [40, 30], width: 1, recorded: false });
+});
+
 test("a click leaves no keyboard focus ring", async ({ page }) => {
 	await loadApp(page);
 	await page.evaluate(() => {
