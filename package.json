@@ -1,6 +1,6 @@
 {
   "name": "@databuddy/replay",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "Recount records browser sessions for visual playback or headless analysis with no runtime dependencies.",
   "keywords": [
     "session-replay",
@@ -75,6 +75,11 @@
       "types": "./dist/record.d.ts",
       "bun": "./src/record.ts",
       "default": "./dist/record.js"
+    },
+    "./canvas": {
+      "types": "./dist/canvas.d.ts",
+      "bun": "./src/canvas.ts",
+      "default": "./dist/canvas.js"
     },
     "./dom": {
       "types": "./dist/dom.d.ts",

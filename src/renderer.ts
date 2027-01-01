@@ -7,6 +7,7 @@ import {
 	MEDIA_PLAY,
 	MOUSE_BLUR,
 	MOUSE_CLICK,
+	MOUSE_DOWN,
 	MOUSE_FOCUS,
 	MOUSE_TOUCH_START,
 	NODE_CDATA,
@@ -36,6 +37,7 @@ import type {
 	IncrementalData,
 	MutationData,
 	Point,
+	SerializedElement,
 	SerializedNode,
 	StyleChange,
 	Viewport,
@@ -46,7 +48,7 @@ import {
 	nodeProperty,
 	scrollPosition,
 } from "./observers";
-import { ignoredAttribute } from "./privacy";
+import { ignoredAttribute, isTypedField } from "./privacy";
 
 export interface RenderOptions {
 	onResize?: (size: Viewport) => void;
@@ -54,6 +56,17 @@ export interface RenderOptions {
 	contentSecurityPolicy?: string;
 }
 
+/** Stands in for an image that isn't recorded, which would otherwise look broken. */
+const CLEAR_IMAGE =
+	"data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+/** Seconds a playing video may be off before it is moved, which makes it stutter. */
+const MEDIA_DRIFT = 0.3;
+/** What a stylesheet says that the viewer's own browser would answer for the visitor. */
+const ABOUT_VISITOR =
+	/:hover|[(\s](?:prefers-(?:color-scheme|reduced-motion)|(?:any-)?(?:hover|pointer))\s*[:)]|color-scheme\s*:/i;
+const VISITOR_QUERY =
+	/\(\s*(prefers-color-scheme|prefers-reduced-motion|(?:any-)?(?:hover|pointer))\s*(?::\s*([a-z-]+)\s*)?\)/gi;
+const SHOWS_SOURCE = new Set(["img", "video", "source"]);
 const STRICT_POLICY =
 	"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 export function createReplayRenderer(
@@ -85,8 +98,12 @@ export function createReplayRenderer(
 	const sheets = new Map<number, CSSStyleSheet>();
 	const playbackSheets = new Map<Document, CSSStyleSheet>();
 	let paused = true;
+	/** Which of the visitor's own settings held. Older recordings don't say. */
+	let media: string | undefined;
 	const scrolls = new Map<Element | Document, ScrollToOptions>();
 	const pendingScrolls = new Set<Element | Document>();
+	// Safari runs no listeners inside a scriptless frame, so the page is also watched from outside.
+	const pageSize = new ResizeObserver(restoreScrolls);
 	const hovered: Element[] = [];
 	const changedStyles = new Set<Element>();
 	const inlineSheets = new Set<Element>();
@@ -94,9 +111,24 @@ export function createReplayRenderer(
 		element: HTMLMediaElement;
 		at: number;
 		time: number;
+		/** How fast the visitor played it. */
+		rate: number;
 	}
+	let speed = 1;
 	const popovers = new Map<Element, boolean>();
 	const playing = new Map<number, PlayingMedia>();
+	const pictures = new WeakMap<HTMLCanvasElement, string>();
+	const undrawn = new Set<HTMLCanvasElement>();
+	const drawn = new WeakMap<
+		HTMLCanvasElement,
+		{ key: string; image: string }
+	>();
+	const roots = new Map<Node, Document | ShadowRoot>();
+	const inserted = new WeakMap<Node, number>();
+	const restyled = new WeakMap<Node, number>();
+	let pageStart = 0;
+	let lastPaint = 0;
+	let pointerInput = false;
 	let timestamp = 0;
 	let ripple: Animation | undefined;
 	let pointer: (Point & { id?: number; click?: boolean }) | undefined;
@@ -132,12 +164,15 @@ export function createReplayRenderer(
 		return isElement(node) ? node : undefined;
 	}
 
-	function playbackStyles() {
+	function playbackStyles(hold = paused) {
 		let rules = "*{overflow-anchor:none!important}";
-		if (paused) {
+		if (hold) {
 			rules +=
 				"*,*::before,*::after,*::marker,*::backdrop{animation-play-state:paused!important}";
 		}
+		// Without scripts, browsers draw controls the page never asked for.
+		rules +=
+			"video:not([controls])::-webkit-media-controls{display:none!important}";
 		return "CSSLayerBlockRule" in window ? `@layer{${rules}}` : rules;
 	}
 
@@ -146,8 +181,13 @@ export function createReplayRenderer(
 			return;
 		}
 		paused = value;
+		holdAnimations(value);
+		followAllMedia();
+	}
+
+	function holdAnimations(hold: boolean) {
 		for (const sheet of playbackSheets.values()) {
-			sheet.replaceSync(playbackStyles());
+			sheet.replaceSync(playbackStyles(hold));
 		}
 	}
 
@@ -155,6 +195,7 @@ export function createReplayRenderer(
 		root: Document | ShadowRoot,
 		styles: CSSStyleSheet[] = []
 	) {
+		roots.set(root, root);
 		const owner = isDocument(root) ? root : root.ownerDocument;
 		const win = owner.defaultView;
 		if (!win || !("adoptedStyleSheets" in root)) {
@@ -187,6 +228,9 @@ export function createReplayRenderer(
 		policy.content = contentSecurityPolicy;
 		root.head.append(policy);
 		secured.add(root);
+		root.addEventListener("load", restoreScrolls, true);
+		root.addEventListener("loadedmetadata", followAllMedia, true);
+		root.fonts?.addEventListener("loadingdone", restoreScrolls);
 	}
 
 	function resetDocument(
@@ -218,7 +262,34 @@ export function createReplayRenderer(
 			: undefined;
 	}
 
-	function rewriteHoverRule(rule: CSSRule) {
+	function asVisitor(query: string) {
+		const held = media;
+		return held
+			? query.replace(VISITOR_QUERY, (_, name: string, value?: string) => {
+					const feature = `(${name}:`.toLowerCase();
+					const any = held.includes(feature);
+					const holds = /^no/i.test(value ?? "")
+						? !any
+						: value
+							? held.includes(`${feature}${value.toLowerCase()})`)
+							: any;
+					return holds ? "(min-width:0)" : "(max-width:0)";
+				})
+			: query;
+	}
+
+	/** A page that follows the visitor's choice of light or dark. */
+	function chosenScheme(value: unknown) {
+		return media &&
+			/\blight\b/i.test(String(value)) &&
+			/\bdark\b/i.test(String(value))
+			? media.includes("prefers-color-scheme:dark")
+				? "dark"
+				: "light"
+			: undefined;
+	}
+
+	function adaptRule(rule: CSSRule) {
 		if (
 			"selectorText" in rule &&
 			typeof rule.selectorText === "string" &&
@@ -229,20 +300,34 @@ export function createReplayRenderer(
 				(part) => (part === ":hover" ? "[data-rr-hover]" : part)
 			);
 		}
+		if ("media" in rule) {
+			const list = rule.media as MediaList;
+			const query = asVisitor(list.mediaText);
+			if (query !== list.mediaText) {
+				list.mediaText = query;
+			}
+		}
+		if (hasStyle(rule)) {
+			const scheme = chosenScheme(rule.style.getPropertyValue("color-scheme"));
+			if (scheme) {
+				rule.style.setProperty(
+					"color-scheme",
+					scheme,
+					rule.style.getPropertyPriority("color-scheme")
+				);
+			}
+		}
 		if (isGroup(rule)) {
 			for (const child of rule.cssRules) {
-				rewriteHoverRule(child);
+				adaptRule(child);
 			}
 		}
 	}
 
-	function rewriteHoverSelectors(
-		sheet: CSSStyleSheet | null | undefined,
-		css: string
-	) {
-		if (sheet && /:hover/i.test(css)) {
+	function adaptSheet(sheet: CSSStyleSheet | null | undefined, css: string) {
+		if (sheet && ABOUT_VISITOR.test(css)) {
 			for (const rule of sheet.cssRules) {
-				rewriteHoverRule(rule);
+				adaptRule(rule);
 			}
 		}
 	}
@@ -262,11 +347,11 @@ export function createReplayRenderer(
 			target =
 				Reflect.get(elementMethods, "assignedSlot", target) ??
 				nodeProperty(target, "parentElement") ??
-				hoverParent(target);
+				parentAcrossRoots(target);
 		}
 	}
 
-	function hoverParent(element: Element): Element | undefined {
+	function parentAcrossRoots(element: Element): Element | undefined {
 		const root = Node.prototype.getRootNode.call(element);
 		const win = nodeProperty(element, "ownerDocument")?.defaultView;
 		return win && root instanceof win.ShadowRoot
@@ -282,6 +367,7 @@ export function createReplayRenderer(
 	}
 
 	function unregisterTree(node: Node) {
+		roots.delete(node);
 		if (isContainer(node)) {
 			scrolls.delete(node);
 		}
@@ -327,13 +413,20 @@ export function createReplayRenderer(
 			key.startsWith("rr_") ||
 			key === "sandbox" ||
 			key === "autofocus" ||
+			key === "autoplay" ||
+			key === "crossorigin" ||
 			key === "action" ||
 			key === "formaction" ||
-			key === "is"
+			key === "is" ||
+			(el.localName === "meta" && key !== "name" && key !== "content")
 		) {
 			return;
 		}
-		if (key === "src" && el.localName !== "img") {
+		if (key === "src" && !SHOWS_SOURCE.has(el.localName)) {
+			return;
+		}
+		if (key === "src" && value === "" && el.localName === "img") {
+			elementMethods.setAttribute.call(el, key, CLEAR_IMAGE);
 			return;
 		}
 		if (
@@ -365,6 +458,12 @@ export function createReplayRenderer(
 		}
 		if (value === null) {
 			elementMethods.removeAttribute.call(el, name);
+		} else if (el.localName === "meta" && key === "content") {
+			elementMethods.setAttribute.call(
+				el,
+				key,
+				chosenScheme(value) ?? String(value)
+			);
 		} else if (typeof value === "object") {
 			if (key !== "style") {
 				return;
@@ -382,6 +481,8 @@ export function createReplayRenderer(
 					style.setProperty(property, entry);
 				}
 			}
+		} else if (key === "media" && el.localName === "style") {
+			elementMethods.setAttribute.call(el, key, asVisitor(String(value)));
 		} else {
 			elementMethods.setAttribute.call(
 				el,
@@ -498,6 +599,13 @@ export function createReplayRenderer(
 		"set",
 		"discard",
 	]);
+	/** The only `meta` that changes how a page looks without reaching the network. */
+	function setsColorScheme({ tagName, attributes }: SerializedElement) {
+		return (
+			tagName.toLowerCase() === "meta" &&
+			String(attributes?.name).toLowerCase() === "color-scheme"
+		);
+	}
 	function trySetMediaControls(
 		element: HTMLMediaElement,
 		rate: unknown,
@@ -513,6 +621,63 @@ export function createReplayRenderer(
 				onError?.(error);
 			}
 		}
+	}
+
+	/** Drawn when the page is, so a seek past many pictures decodes only the last. */
+	function showCanvas(el: Element, picture?: unknown) {
+		const win = el.ownerDocument.defaultView;
+		if (!(win && el instanceof win.HTMLCanvasElement)) {
+			return;
+		}
+		if (
+			typeof picture === "string" &&
+			/^data:image\/(png|jpeg|webp);base64,/i.test(picture)
+		) {
+			pictures.set(el, picture);
+		}
+		undrawn.add(el);
+	}
+
+	/** Without scripts a page gives its canvases no size and paints nothing in them, so each one shows an image of its size. */
+	function drawCanvases() {
+		for (const canvas of undrawn) {
+			const { height, width } = canvas;
+			const picture = pictures.get(canvas);
+			const key = `${width} ${height} ${picture}`;
+			const show = (image: string) =>
+				canvas.style.setProperty("content", image, "important");
+			const last = drawn.get(canvas);
+			if (last) {
+				// The page may have replaced the whole style attribute.
+				show(last.image);
+				if (last.key === key) {
+					continue;
+				}
+			}
+			const size = `width="${width}" height="${height}" preserveAspectRatio="none"`;
+			const source = `data:image/svg+xml,${encodeURIComponent(
+				`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" ${size}>${
+					picture ? `<image href="${picture}" ${size}/>` : ""
+				}</svg>`
+			)}`;
+			const finish = () => {
+				if (
+					`${canvas.width} ${canvas.height} ${pictures.get(canvas)}` === key
+				) {
+					const image = `url("${source}")`;
+					drawn.set(canvas, { key, image });
+					show(image);
+				}
+			};
+			if (!picture) {
+				finish();
+				continue;
+			}
+			const loading = canvas.ownerDocument.createElement("img");
+			loading.src = source;
+			loading.decode().then(finish, () => undefined);
+		}
+		undrawn.clear();
 	}
 
 	function mount(
@@ -548,7 +713,10 @@ export function createReplayRenderer(
 			}
 			case NODE_ELEMENT: {
 				const tag = data.tagName.toLowerCase();
-				if (inert.has(tag) || !/^[a-z][a-z0-9-]*$/.test(tag)) {
+				if (
+					(inert.has(tag) && !setsColorScheme(data)) ||
+					!/^[a-z][a-z0-9-]*$/.test(tag)
+				) {
 					return;
 				}
 				const win = doc.defaultView;
@@ -566,6 +734,9 @@ export function createReplayRenderer(
 						: data.isSVG
 							? doc.createElementNS("http://www.w3.org/2000/svg", data.tagName)
 							: doc.createElement(tag);
+				if (typeof data.attributes?.rr_media === "string") {
+					media = data.attributes.rr_media;
+				}
 				if (tag === "iframe") {
 					el.setAttribute("sandbox", "allow-same-origin");
 				}
@@ -622,29 +793,19 @@ export function createReplayRenderer(
 							? attributes.rr_mediaCurrentTime
 							: 0;
 					if (time) {
-						el.currentTime = time;
+						moveMedia(el, time);
 					}
 					if (attributes.rr_mediaState === "played") {
-						playing.set(data.id, { element: el, at: timestamp, time });
+						playing.set(data.id, {
+							element: el,
+							at: timestamp,
+							time,
+							rate: el.playbackRate,
+						});
 					}
 				}
-				if (tag === "canvas" && win && el instanceof win.HTMLCanvasElement) {
-					const src = attributes.rr_dataURL;
-					if (
-						typeof src === "string" &&
-						/^data:image\/(png|jpeg|webp);base64,/i.test(src)
-					) {
-						const image = new win.Image();
-						image.src = src;
-						image.decode().then(
-							() => {
-								if (el.isConnected && nodes.get(data.id) === el) {
-									el.getContext("2d")?.drawImage(image, 0, 0);
-								}
-							},
-							() => undefined
-						);
-					}
+				if (tag === "canvas") {
+					showCanvas(el, attributes.rr_dataURL);
 				}
 				node = el;
 				break;
@@ -742,6 +903,10 @@ export function createReplayRenderer(
 		const next =
 			nextId || !sibling ? sibling : nodeProperty(sibling, "nextSibling");
 		mount(host, node, next ?? undefined);
+		const added = nodes.get(node.id);
+		if (added) {
+			inserted.set(added, timestamp);
+		}
 		childrenChanged(host);
 	}
 
@@ -773,6 +938,21 @@ export function createReplayRenderer(
 	function queueScroll(target: Element | Document, options: ScrollToOptions) {
 		scrolls.set(target, { ...options, behavior: "instant" });
 		pendingScrolls.add(target);
+	}
+
+	function scrollTo(target: Element | Document, position: ScrollToOptions) {
+		if (isDocument(target)) {
+			target.defaultView?.scrollTo(position);
+		} else {
+			Reflect.apply(elementMethods.scrollTo, target, [position]);
+		}
+	}
+
+	// A page can be too short for its offset until images, styles and fonts load.
+	function restoreScrolls() {
+		for (const [target, position] of scrolls) {
+			scrollTo(target, position);
+		}
 	}
 
 	function move(
@@ -827,6 +1007,10 @@ export function createReplayRenderer(
 					const el = getElement(id);
 					if (el) {
 						setAttributes(el, attributes);
+						showCanvas(el, attributes.rr_dataURL);
+						if (Object.entries(attributes).some(startsAnimation)) {
+							restyled.set(el, timestamp);
+						}
 						const mode = attributes.rr_open_mode;
 						if (mode === "popover" || mode === null) {
 							popovers.set(el, mode !== null);
@@ -855,6 +1039,7 @@ export function createReplayRenderer(
 			}
 			case SOURCE_MOUSE_INTERACTION: {
 				const { x, y, id, type } = change;
+				pointerInput ||= type === MOUSE_DOWN || type === MOUSE_TOUCH_START;
 				if (x !== undefined && y !== undefined) {
 					pointer = {
 						x,
@@ -867,7 +1052,12 @@ export function createReplayRenderer(
 				const win = el?.ownerDocument.defaultView;
 				if (win && el instanceof win.HTMLElement) {
 					if (type === MOUSE_FOCUS) {
-						el.focus({ preventScroll: true });
+						const ring = isTypedField(el) || !pointerInput;
+						el.focus({
+							preventScroll: true,
+							...(!ring && { focusVisible: false }),
+						});
+						pointerInput = false;
 					}
 					if (type === MOUSE_BLUR) {
 						el.blur();
@@ -910,13 +1100,22 @@ export function createReplayRenderer(
 					const time =
 						change.currentTime ??
 						(previous ? mediaTime(previous, timestamp) : el.currentTime);
-					el.currentTime = time;
-					if (change.type === MEDIA_PAUSE) {
-						playing.delete(change.id);
-					} else if (previous || change.type === MEDIA_PLAY) {
-						playing.set(change.id, { element: el, at: timestamp, time });
+					moveMedia(el, time);
+					if (previous) {
+						el.playbackRate = previous.rate;
 					}
 					trySetMediaControls(el, change.playbackRate, change.volume);
+					if (change.type === MEDIA_PAUSE) {
+						playing.delete(change.id);
+						el.pause();
+					} else if (previous || change.type === MEDIA_PLAY) {
+						playing.set(change.id, {
+							element: el,
+							at: timestamp,
+							time,
+							rate: el.playbackRate,
+						});
+					}
 					if (change.loop !== undefined) {
 						el.loop = change.loop;
 					}
@@ -955,7 +1154,7 @@ export function createReplayRenderer(
 					} else {
 						sheet?.replaceSync(css);
 					}
-					rewriteHoverSelectors(owner?.sheet ?? sheet, css);
+					adaptSheet(owner?.sheet ?? sheet, css);
 					return;
 				}
 				if (!sheet) {
@@ -970,8 +1169,8 @@ export function createReplayRenderer(
 					if (target) {
 						const inserted = target.parent.insertRule(rule, target.index);
 						const added = target.parent.cssRules[inserted];
-						if (added && /:hover/i.test(rule)) {
-							rewriteHoverRule(added);
+						if (added && ABOUT_VISITOR.test(rule)) {
+							adaptRule(added);
 						}
 					}
 				}
@@ -991,7 +1190,7 @@ export function createReplayRenderer(
 					const sheet = sheets.get(styleId) ?? new win.CSSStyleSheet();
 					const css = rules.map(({ rule }) => rule).join("\n");
 					sheet.replaceSync(css);
-					rewriteHoverSelectors(sheet, css);
+					adaptSheet(sheet, css);
 					sheets.set(styleId, sheet);
 				}
 				adoptSheets(
@@ -1024,6 +1223,11 @@ export function createReplayRenderer(
 	}
 
 	function clearPageState() {
+		media = undefined;
+		pageSize.disconnect();
+		roots.clear();
+		undrawn.clear();
+		pointerInput = false;
 		nodes.clear();
 		playing.clear();
 		popovers.clear();
@@ -1047,11 +1251,13 @@ export function createReplayRenderer(
 				resize(event.data);
 			} else if (event.type === EVENT_FULL_SNAPSHOT && frame.contentDocument) {
 				clearPageState();
+				pageStart = timestamp;
 				mount(frame.contentDocument, event.data.node);
 				if (marker) {
 					pointer = { x: marker.x, y: marker.y };
 				}
 				queueScroll(frame.contentDocument, event.data.initialOffset);
+				pageSize.observe(frame.contentDocument.documentElement);
 			} else if (event.type === EVENT_INCREMENTAL_SNAPSHOT) {
 				applyChange(event.data);
 			}
@@ -1065,16 +1271,125 @@ export function createReplayRenderer(
 		}
 	}
 
+	/** Styles can name any attribute, but these only tell a reader something or are changed by an animation itself. */
+	function startsAnimation([name, value]: [string, unknown]) {
+		if (name === "style") {
+			// Text is a first style. Later ones list what changed in it.
+			const changed =
+				typeof value === "string" ? value : Object.keys(value ?? {}).join();
+			return changed.includes("animation");
+		}
+		return !/^(?:title|alt|href|src|value|rr_.*)$/.test(name);
+	}
+
+	function startOf(target: Element) {
+		let start = Math.max(pageStart, restyled.get(target) ?? 0);
+		let node: Element | undefined = target;
+		while (node) {
+			start = Math.max(start, inserted.get(node) ?? 0);
+			node = nodeProperty(node, "parentElement") ?? parentAcrossRoots(node);
+		}
+		return start;
+	}
+
+	/** A seek draws the page at once, so what had faded in by then starts over. Move it on. */
+	function catchUpAnimations(now: number) {
+		const timed = new Map<Animation, Element>();
+		for (const root of roots.values()) {
+			const owner = isDocument(root) ? root : root.ownerDocument;
+			const win = owner.defaultView;
+			for (const animation of root.getAnimations?.() ?? []) {
+				const { effect, timeline } = animation;
+				if (
+					win &&
+					timeline === owner.timeline &&
+					effect instanceof win.KeyframeEffect &&
+					effect.target
+				) {
+					timed.set(animation, effect.target);
+				} else if (
+					timeline &&
+					timeline !== owner.timeline &&
+					animation.playState === "paused"
+				) {
+					// Scrolling moves it, not time, so pausing playback must not hold it where it began.
+					animation.play();
+				}
+			}
+		}
+		if (!timed.size) {
+			return;
+		}
+		// Only without the player's own pause can one the page paused be told apart.
+		if (paused) {
+			holdAnimations(false);
+		}
+		const running = [...timed].filter(
+			([animation]) => animation.playState !== "paused"
+		);
+		if (paused) {
+			holdAnimations(true);
+		}
+		for (const [animation, target] of running) {
+			animation.currentTime = Math.max(0, now - startOf(target));
+		}
+	}
+
+	/** A video set to load nothing until it plays would show its poster when a paused recording moves through it. */
+	function moveMedia(element: HTMLMediaElement, time: number) {
+		if (time && element.preload !== "auto") {
+			element.preload = "auto";
+		}
+		element.currentTime = time;
+	}
+
 	function mediaTime(state: PlayingMedia, now: number) {
-		return state.time + ((now - state.at) * state.element.playbackRate) / 1000;
+		return state.time + ((now - state.at) * state.rate) / 1000;
+	}
+
+	/** A playing video runs by itself. Moving it on every frame would reload it on every frame. */
+	function followMedia(state: PlayingMedia, now: number) {
+		const { element } = state;
+		let time = mediaTime(state, now);
+		// Browsers refuse a speed outside these.
+		const rate =
+			state.rate && Math.min(16, Math.max(0.0625, state.rate * speed));
+		if (element.playbackRate !== rate) {
+			element.playbackRate = rate;
+		}
+		if (element.duration > 0) {
+			time = element.loop
+				? time % element.duration
+				: Math.min(time, element.duration);
+		}
+		const { readyState, seekable } = element;
+		// A server that can't send part of a file leaves its video with nowhere to move to.
+		const canMove = !readyState || (seekable.length > 0 && seekable.end(0) > 0);
+		if (
+			canMove &&
+			Math.abs(element.currentTime - time) > (paused ? 0 : MEDIA_DRIFT)
+		) {
+			moveMedia(element, time);
+		}
+		if (paused) {
+			element.pause();
+		} else if (element.paused && !element.ended) {
+			element.play().catch(() => undefined);
+		}
+	}
+
+	function followAllMedia() {
+		for (const state of playing.values()) {
+			followMedia(state, lastPaint);
+		}
 	}
 
 	function paint(now: number) {
-		for (const state of playing.values()) {
-			state.element.currentTime = mediaTime(state, now);
-		}
+		lastPaint = now;
+		followAllMedia();
+		drawCanvases();
 		for (const el of changedStyles) {
-			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
+			adaptSheet(styleElement(el)?.sheet, el.textContent ?? "");
 		}
 		changedStyles.clear();
 		if (pendingScrolls.size) {
@@ -1098,14 +1413,13 @@ export function createReplayRenderer(
 			if (!position.left && !position.top) {
 				scrolls.delete(target);
 			}
-			if (isDocument(target)) {
-				target.defaultView?.scrollTo(position);
-			} else if (
+			if (
+				isDocument(target) ||
 				pendingScrolls.has(target) ||
 				target.scrollTop !== position.top ||
 				target.scrollLeft !== position.left
 			) {
-				Reflect.apply(elementMethods.scrollTo, target, [position]);
+				scrollTo(target, position);
 			}
 		}
 		pendingScrolls.clear();
@@ -1169,7 +1483,11 @@ export function createReplayRenderer(
 		scrollOf,
 		resize,
 		paint,
+		catchUpAnimations,
 		setPaused,
+		setSpeed(value: number) {
+			speed = value;
+		},
 		destroy() {
 			clearPageState();
 			frame.remove();

@@ -330,6 +330,8 @@ Recount never reads what a field holds. It asks the browser whether the field is
 
 Call `recorder.snapshot()` when resuming capture. Returning `false` from `beforeSnapshot` skips a manual snapshot. A change to blocking or masking requires a new snapshot. If the hook declines that snapshot, Recount stops recording and calls `onError` if provided. Start a new recorder to resume.
 
+An animation can change an element's attributes on every frame. Return `true` from `deferAttributes(id)` to put off recording an element's changes. Recount doesn't read a waiting element, and records its changes as one when `deferAttributes` next returns `false`, or when you call `recorder.flushAttributes()`. Changes to blocking, masking, `hidden` and `open` never wait.
+
 For long sessions, flush batches outside input handlers and handle delivery and retries in your application.
 
 - `recordDOM` skips interaction listeners, field state, frame documents and dynamic stylesheet hooks.
@@ -349,7 +351,8 @@ Both recorders support `active` for consent checks. Call `stop()` to drain pendi
 | Display values | Progress bars, meters and numbered list items retain their numeric values outside private regions. `maskDisplayValues: true` masks these values and strips fragments from SVG `href` changes. Local SVG references in snapshots are preserved. |
 | Fields | Typed values are never read. Filled fields and text in editable areas all show the same mask, whatever its length. Checked state can remain visible. Number inputs display the mask as a placeholder during playback. Dropdown choices are omitted. Use `recordInputs: false` to omit field state. |
 | URLs | Credentials, query strings and fragments are stripped. `/_next/image` and `/_vercel/image` addresses become the source image's address. Google Fonts links keep `family` and `display`. Use `maskPath` for identifiers in paths. |
-| Labels and metadata | Labels are copied verbatim. Titles, `aria-label`, `aria-valuenow`, `download` and most `data-*` values are masked. Framework attributes such as `wire:snapshot` and `x-data`, and custom element attributes other than common styling ones, keep only their names. CSS, classes, IDs and other attributes can contain private data. Inspect a test recording before collecting sessions. |
+| Device settings | A recording notes whether the visitor prefers a dark page or less motion, and whether they use a mouse or touch, so the page replays in the look they had. |
+| Labels and metadata | Labels are copied verbatim. Titles, `aria-label`, `aria-valuenow`, `download` and most `data-*` values are masked. A `data-*` or custom element value that a stylesheet names in a selector is shown, because the stylesheet already records it. Framework attributes such as `wire:snapshot` and `x-data`, and custom element attributes other than common styling ones, keep only their names. CSS, classes, IDs and other attributes can contain private data. Inspect a test recording before collecting sessions. |
 
 ### Save and load
 
@@ -384,8 +387,12 @@ To inspect an action, call `player.seek(action.offsetMs)` then `player.getNode(a
 ### Playback limits
 
 - The scriptless iframe blocks remote resources. External images, fonts and styles may be missing. It supports open shadow trees, dialogs, popovers and hover styles. Autocomplete is disabled. Treat recorded content as untrusted.
-- Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking does not reconstruct an animation's exact progress.
-- Capture skips pixels. The player restores embedded PNG, JPEG and WebP canvas images. Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
+- Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking estimates an animation's progress from when its element appeared or its attributes last changed.
+- A stylesheet the recorder can't read, such as one from another site without CORS, follows the viewer's own light or dark setting when the player loads it.
+- A video moves from the moment it was told to play, and is corrected once the visitor's had loaded enough to move.
+- Safari draws a play or pause button over every video in playback, because the player runs no scripts.
+- Canvases replay empty unless you pass `canvas: recordCanvases()` from `@databuddy/replay/canvas` to `record`. It records small pictures of the unmasked canvases on screen: one a second after the visitor does something, then half as often each time, down to one every 16 seconds. A canvas that holds pictures from another site can't be read. A chart or drawing can show private data, so look at a test recording first.
+- Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
 - Media controls and elapsed time replay offline and muted. Loop boundaries can drift without a known duration.
 - Pointer and scroll positions between samples are estimates. A click interrupts the pointer path. Each scrolling element keeps its own path through clicks. Page, snapshot and viewport changes stop interpolation. On a repeat snapshot of the same page and viewport, the player keeps the last mouse position without repeating a click or carrying over a hover target. It skips this for touch events and recordings with attached frames, where coordinates may be relative to a child document.
 

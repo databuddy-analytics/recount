@@ -1,3 +1,4 @@
+import type { CanvasRecorder } from "./canvas";
 import { startRecording } from "./capture";
 import type { DOMOptions, Recorder } from "./dom";
 import { frameConnections, type FrameMessages } from "./frames";
@@ -12,6 +13,8 @@ export interface RecordOptions extends DOMOptions {
 	recordMedia?: boolean;
 	recordStyles?: boolean | "live";
 	recordIframes?: boolean;
+	/** `recordCanvases()` from `/canvas`. Without it, canvases replay empty. */
+	canvas?: CanvasRecorder;
 	frameMessages?: FrameMessages;
 }
 

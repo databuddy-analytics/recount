@@ -103,8 +103,11 @@ const interactions = {
 	focus: MOUSE_FOCUS,
 	blur: MOUSE_BLUR,
 } as const;
+/** Milliseconds a video may lag behind what was recorded of it. */
+const LATE_START = 300;
 const media = {
 	play: MEDIA_PLAY,
+	playing: MEDIA_PLAY,
 	pause: MEDIA_PAUSE,
 	seeked: MEDIA_SEEKED,
 	volumechange: MEDIA_VOLUME_CHANGE,
@@ -720,6 +723,7 @@ export function observeActivity(
 		);
 	}
 	if (config.recordMedia !== false) {
+		const reported = new WeakMap<Element, number>();
 		for (const [name, type] of Object.entries(media)) {
 			root.addEventListener(
 				name,
@@ -731,6 +735,18 @@ export function observeActivity(
 					const id = idFor(target, "flush");
 					if (id !== undefined && id >= 0) {
 						const { currentTime, volume, muted, loop, playbackRate } = target;
+						const began =
+							performance.now() - (currentTime * 1000) / playbackRate;
+						const last = reported.get(target);
+						// A video moves only once enough of it has arrived, which can be long after it was told to play.
+						if (
+							name === "playing" &&
+							last !== undefined &&
+							Math.abs(began - last) < LATE_START
+						) {
+							return;
+						}
+						reported.set(target, began);
 						send(
 							{
 								source: SOURCE_MEDIA_INTERACTION,
