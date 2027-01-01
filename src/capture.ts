@@ -1551,6 +1551,26 @@ function observeDocument(
 		config.emit(event);
 	}
 	startup = undefined;
+	config.canvas?.({
+		signal,
+		find: () =>
+			[...roots.keys()].flatMap((root) =>
+				[...root.querySelectorAll("canvas")].flatMap((element) => {
+					const id = textPolicy(element) === "visible" && idFor(element);
+					return id && id > 0 ? [{ element, id }] : [];
+				})
+			),
+		send: (id, picture) =>
+			emit(
+				incrementalEvent({
+					source: SOURCE_MUTATION,
+					adds: [],
+					removes: [],
+					texts: [],
+					attributes: [{ id, attributes: { rr_dataURL: picture } }],
+				})
+			),
+	});
 	const releaseDeferred = (release: "all" | "due") => {
 		for (const doc of new Set(
 			[...deferred.keys()].map((node) => node.ownerDocument)

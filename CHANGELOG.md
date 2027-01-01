@@ -11,6 +11,7 @@
 - After a seek, show entrance animations as far along as they were at that moment, so menus, drawers and sections that had faded in are no longer invisible. Animations driven by scrolling are left alone.
 - Play recorded videos when `contentSecurityPolicy` allows their address. They run by themselves, loop, and stop with the player. Before, a video never loaded and only its poster showed.
 - Load pictures and videos marked `crossorigin` from servers that only answer the original site.
+- Add `recordCanvases()` in `@databuddy/replay/canvas`, which records small pictures of canvases. It is off unless you pass it.
 - Hide the controls browsers draw on videos that never had any, and the keyboard focus ring after a click.
 
 ## 1.1.5

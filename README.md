@@ -387,7 +387,8 @@ To inspect an action, call `player.seek(action.offsetMs)` then `player.getNode(a
 
 - The scriptless iframe blocks remote resources. External images, fonts and styles may be missing. It supports open shadow trees, dialogs, popovers and hover styles. Autocomplete is disabled. Treat recorded content as untrusted.
 - Pausing and finishing also pause CSS animations in browsers with constructible stylesheets. Inline `!important` rules can override that pause. Seeking does not reconstruct an animation's exact progress.
-- Capture skips pixels. The player restores embedded PNG, JPEG and WebP canvas images. Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
+- Canvases replay empty unless you pass `canvas: recordCanvases()` from `@databuddy/replay/canvas` to `record`. It records small pictures of the unmasked canvases on screen: one a second after the visitor does something, then half as often each time, down to one every 16 seconds. A canvas that holds pictures from another site can't be read. A chart or drawing can show private data, so look at a test recording first.
+- Canvas and WebGL commands, closed shadow roots and third-party plugins are unsupported.
 - Media controls and elapsed time replay offline and muted. Loop boundaries can drift without a known duration.
 - Pointer and scroll positions between samples are estimates. A click interrupts the pointer path. Each scrolling element keeps its own path through clicks. Page, snapshot and viewport changes stop interpolation. On a repeat snapshot of the same page and viewport, the player keeps the last mouse position without repeating a click or carrying over a hover target. It skips this for touch events and recordings with attached frames, where coordinates may be relative to a child document.
 

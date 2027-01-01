@@ -22,6 +22,7 @@ declare global {
 	interface Window {
 		replayApp: typeof import("../src/index");
 		recountFormat: typeof import("../src/format");
+		recordCanvases: typeof import("../src/canvas").recordCanvases;
 		checkoutRecorder: Recorder;
 		activityRecorder: Pick<Recorder, "stop">;
 		timeline: TimelineEvent[];
@@ -160,7 +161,7 @@ test.beforeAll(() => {
 			`const entry = process.cwd() + "/consumer.js";
 			const result = await Bun.build({
 				entrypoints: [entry],
-				files: { [entry]: 'import * as replay from "@databuddy/replay"; import * as format from "@databuddy/replay/format"; window.replayApp = replay; window.recountFormat = format;' },
+				files: { [entry]: 'import * as replay from "@databuddy/replay"; import * as format from "@databuddy/replay/format"; import { recordCanvases } from "@databuddy/replay/canvas"; window.replayApp = replay; window.recountFormat = format; window.recordCanvases = recordCanvases;' },
 				target: "browser", format: "iife", minify: true,
 			});
 			if (!result.success) throw new AggregateError(result.logs);
@@ -1267,6 +1268,102 @@ test("a looping video plays by itself, lands in the right loop after a seek and 
 	expect(moves.running).toBe(true);
 	expect(moves.set).toBeLessThan(8);
 	expect((await read()).paused).toBe(true);
+});
+
+test("canvases replay as pictures, except masked, blocked and unreadable ones", async ({
+	page,
+}) => {
+	await loadApp(page);
+	await page.route("https://other.example.test/dot.svg", (route) =>
+		route.fulfill({
+			contentType: "image/svg+xml",
+			body: '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9" fill="red"/></svg>',
+		})
+	);
+	await page.evaluate(async () => {
+		document.body.insertAdjacentHTML(
+			"afterbegin",
+			`<div data-replay-unmask><canvas id="drawing"></canvas><canvas id="scene"></canvas><canvas id="foreign"></canvas>
+			<p class="rr-mask"><canvas id="masked"></canvas></p><p data-replay-block><canvas id="blocked"></canvas></p></div>`
+		);
+		const find = (id: string) => {
+			const canvas = document.querySelector<HTMLCanvasElement>(`#${id}`);
+			if (!canvas) {
+				throw new Error(`Missing ${id}`);
+			}
+			canvas.width = 800;
+			canvas.height = 400;
+			canvas.style.width = "90px";
+			return canvas;
+		};
+		const fill = (id: string, color: string) => {
+			const context = find(id).getContext("2d");
+			if (context) {
+				context.fillStyle = color;
+				context.fillRect(0, 0, 800, 400);
+			}
+		};
+		fill("drawing", "rgb(255,0,0)");
+		fill("masked", "rgb(255,0,0)");
+		fill("blocked", "rgb(255,0,0)");
+		const image = new Image();
+		image.src = "https://other.example.test/dot.svg";
+		await image.decode();
+		find("foreign").getContext("2d")?.drawImage(image, 0, 0);
+		const scene = find("scene").getContext("webgl");
+		const draw = () => {
+			scene?.clearColor(0, 1, 0, 1);
+			scene?.clear(scene.COLOR_BUFFER_BIT);
+			requestAnimationFrame(draw);
+		};
+		requestAnimationFrame(draw);
+		window.checkoutEvents = [];
+		window.checkoutRecorder = window.replayApp.record({
+			emit: (event) => window.checkoutEvents.push(event),
+			canvas: window.recordCanvases({ every: 200 }),
+		});
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		fill("drawing", "rgb(0,0,255)");
+	});
+	await page.locator("button").click();
+	await page.waitForTimeout(600);
+	const colors = await page.evaluate(async () => {
+		window.checkoutRecorder.stop();
+		const root = document.createElement("div");
+		document.body.append(root);
+		const events = window.checkoutEvents;
+		const player = window.replayApp.createPlayer({ root, events });
+		const read = async (at: number) => {
+			player.seek(at);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			const doc = root.querySelector("iframe")?.contentDocument;
+			return ["drawing", "scene", "foreign", "masked", "blocked"].map((id) => {
+				const pixel = doc
+					?.querySelector<HTMLCanvasElement>(`#${id}`)
+					?.getContext("2d")
+					?.getImageData(700, 300, 1, 1).data;
+				return (
+					pixel && [...pixel].map((value) => Math.round(value / 255)).join("")
+				);
+			});
+		};
+		const pictures = events.filter((event) =>
+			JSON.stringify(event).includes("rr_dataURL")
+		);
+		const start = events[0]?.timestamp ?? 0;
+		return {
+			early: await read((pictures[1]?.timestamp ?? 0) - start),
+			late: await read(player.duration),
+			largest: Math.max(
+				...pictures.map((event) => JSON.stringify(event).length)
+			),
+		};
+	});
+	const empty = "0000";
+	expect(colors.early.slice(0, 4)).toEqual(["1001", "0101", empty, empty]);
+	expect(colors.late.slice(0, 4)).toEqual(["0011", "0101", empty, empty]);
+	expect(colors.late[4] ?? empty).toBe(empty);
+	expect(colors.largest).toBeLessThan(5000);
 });
 
 test("a click leaves no keyboard focus ring", async ({ page }) => {

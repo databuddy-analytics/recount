@@ -104,6 +104,8 @@ export function createReplayRenderer(
 	}
 	const popovers = new Map<Element, boolean>();
 	const playing = new Map<number, PlayingMedia>();
+	const pictures = new WeakMap<HTMLCanvasElement, string>();
+	const undrawn = new Set<HTMLCanvasElement>();
 	const roots = new Map<Node, Document | ShadowRoot>();
 	const inserted = new WeakMap<Node, number>();
 	const restyled = new WeakMap<Node, number>();
@@ -547,6 +549,43 @@ export function createReplayRenderer(
 		}
 	}
 
+	/** Drawn when the page is, so a seek past many pictures decodes only the last. */
+	function showPicture(el: Element, picture: unknown) {
+		const win = el.ownerDocument.defaultView;
+		if (
+			win &&
+			el instanceof win.HTMLCanvasElement &&
+			typeof picture === "string" &&
+			/^data:image\/(png|jpeg|webp);base64,/i.test(picture)
+		) {
+			pictures.set(el, picture);
+			undrawn.add(el);
+		}
+	}
+
+	function drawPictures() {
+		for (const canvas of undrawn) {
+			const picture = pictures.get(canvas);
+			if (!picture) {
+				continue;
+			}
+			const image = canvas.ownerDocument.createElement("img");
+			image.src = picture;
+			image.decode().then(
+				() => {
+					if (pictures.get(canvas) === picture) {
+						const { height, width } = canvas;
+						const context = canvas.getContext("2d");
+						context?.clearRect(0, 0, width, height);
+						context?.drawImage(image, 0, 0, width, height);
+					}
+				},
+				() => undefined
+			);
+		}
+		undrawn.clear();
+	}
+
 	function mount(
 		parent: RecordedNode,
 		data: SerializedNode,
@@ -663,23 +702,8 @@ export function createReplayRenderer(
 						playing.set(data.id, { element: el, at: timestamp, time });
 					}
 				}
-				if (tag === "canvas" && win && el instanceof win.HTMLCanvasElement) {
-					const src = attributes.rr_dataURL;
-					if (
-						typeof src === "string" &&
-						/^data:image\/(png|jpeg|webp);base64,/i.test(src)
-					) {
-						const image = new win.Image();
-						image.src = src;
-						image.decode().then(
-							() => {
-								if (el.isConnected && nodes.get(data.id) === el) {
-									el.getContext("2d")?.drawImage(image, 0, 0);
-								}
-							},
-							() => undefined
-						);
-					}
+				if (tag === "canvas") {
+					showPicture(el, attributes.rr_dataURL);
 				}
 				node = el;
 				break;
@@ -881,6 +905,7 @@ export function createReplayRenderer(
 					const el = getElement(id);
 					if (el) {
 						setAttributes(el, attributes);
+						showPicture(el, attributes.rr_dataURL);
 						if (Object.keys(attributes).some((key) => key !== "style")) {
 							restyled.set(el, timestamp);
 						}
@@ -1090,6 +1115,7 @@ export function createReplayRenderer(
 	function clearPageState() {
 		pageSize.disconnect();
 		roots.clear();
+		undrawn.clear();
 		pointerInput = false;
 		nodes.clear();
 		playing.clear();
@@ -1201,6 +1227,7 @@ export function createReplayRenderer(
 	function paint(now: number) {
 		lastPaint = now;
 		followAllMedia();
+		drawPictures();
 		for (const el of changedStyles) {
 			rewriteHoverSelectors(styleElement(el)?.sheet, el.textContent ?? "");
 		}
