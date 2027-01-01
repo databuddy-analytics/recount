@@ -248,11 +248,7 @@ const event = named(
 		object({
 			timestamp,
 			type: T.Literal(EventType.Meta),
-			data: object({
-				...viewport,
-				href: text,
-				media: T.Optional(T.Array(text)),
-			}),
+			data: object({ ...viewport, href: text }),
 		}),
 		object({
 			timestamp,

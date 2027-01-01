@@ -68,7 +68,7 @@ At the start of each chunk set time to zero, each motion source's coordinates to
 
 | Row | Expansion |
 | --- | --- |
-| `[dt, href, width, height]` | Page URL and viewport. A string in the second cell identifies this row. A page event that also lists the visitor's settings in `media` is written as an object row. |
+| `[dt, href, width, height]` | Page URL and viewport. A string in the second cell identifies this row. |
 | `[dt, -1, tree]` | Full snapshot at scroll position `{ "left": 0, "top": 0 }` |
 | `[dt, -1, tree, initialOffset]` | Full snapshot with an explicit scroll position |
 | `[dt, -2, data]` | Incremental event using the supplied expanded data, with no predictor changes |

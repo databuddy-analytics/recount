@@ -207,15 +207,15 @@ function isColorScheme(node: Element) {
 
 /** What a stylesheet can ask about the visitor's device and wishes, and the player's device would answer differently. */
 const VISITOR_MEDIA = [
-	"prefers-color-scheme:dark",
-	"prefers-color-scheme:light",
-	"prefers-reduced-motion:reduce",
-	"hover:hover",
-	"any-hover:hover",
-	"pointer:fine",
-	"pointer:coarse",
-	"any-pointer:fine",
-	"any-pointer:coarse",
+	"(prefers-color-scheme:dark)",
+	"(prefers-color-scheme:light)",
+	"(prefers-reduced-motion:reduce)",
+	"(hover:hover)",
+	"(any-hover:hover)",
+	"(pointer:fine)",
+	"(pointer:coarse)",
+	"(any-pointer:fine)",
+	"(any-pointer:coarse)",
 ];
 
 const CSS_IMPORT = /@(?:import\b|[a-z]*\\)/i;
@@ -770,6 +770,11 @@ function observeDocument(
 			} else if (attrs.popover != null && matchesState(node, ":popover-open")) {
 				attrs.rr_open_mode = "popover";
 			}
+		}
+		if (node === document.documentElement) {
+			attrs.rr_media = VISITOR_MEDIA.filter(
+				(query) => matchMedia(query).matches
+			).join(" ");
 		}
 		switch (tagName) {
 			case "input":
@@ -1539,20 +1544,10 @@ function observeDocument(
 		return;
 	}
 	const timestamp = Date.now();
-	const media = VISITOR_MEDIA.filter((query) => {
-		const list = matchMedia(`(${query})`);
-		list.addEventListener?.("change", () => refresh(), { signal });
-		return list.matches;
-	});
 	emit({
 		type: EVENT_META,
 		timestamp,
-		data: {
-			href: location.href,
-			width: innerWidth,
-			height: innerHeight,
-			media,
-		},
+		data: { href: location.href, width: innerWidth, height: innerHeight },
 	});
 	const snapshot: ReplayEvent = {
 		type: EVENT_FULL_SNAPSHOT,
@@ -1566,6 +1561,9 @@ function observeDocument(
 	};
 	emit(snapshot, document.baseURI);
 	watch(document);
+	for (const query of VISITOR_MEDIA) {
+		matchMedia(query).addEventListener?.("change", () => refresh(), { signal });
+	}
 	flushAttachments();
 	for (const event of startup) {
 		if (signal.aborted || !active()) {

@@ -1172,6 +1172,35 @@ test("a seek lands on a menu that has faded in, and partway through one that has
 	]);
 });
 
+test("a video that waits for its data is recorded again when it moves", async ({
+	page,
+}) => {
+	await loadApp(page);
+	const plays = await page.evaluate(async () => {
+		document.body.insertAdjacentHTML("beforeend", "<video></video>");
+		const video = document.querySelector("video");
+		const events: ReplayEvent[] = [];
+		const recorder = window.replayApp.record({
+			emit: (event) => events.push(event),
+		});
+		const count = () =>
+			events.filter(
+				({ data, type }) => type === 3 && "source" in data && data.source === 7
+			).length;
+		const counts: number[] = [];
+		video?.dispatchEvent(new Event("play"));
+		video?.dispatchEvent(new Event("playing"));
+		counts.push(count());
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		video?.dispatchEvent(new Event("playing"));
+		video?.dispatchEvent(new Event("playing"));
+		counts.push(count());
+		recorder.stop();
+		return counts;
+	});
+	expect(plays).toEqual([1, 2]);
+});
+
 test("a looping video plays by itself, lands in the right loop after a seek and stops with the player", async ({
 	page,
 }) => {

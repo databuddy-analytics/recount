@@ -10,6 +10,7 @@
 - Return to the recorded scroll position once late pictures, styles and fonts make the page long enough.
 - After a seek, show entrance animations as far along as they were at that moment, so menus, drawers and sections that had faded in are no longer invisible. Animations driven by scrolling are left alone.
 - Play recorded videos when `contentSecurityPolicy` allows their address. They run by themselves, loop, and stop with the player. Before, a video never loaded and only its poster showed.
+- Record when a video starts to move, not only when it was told to play. On a slow connection the replay ran ahead of what the visitor saw.
 - Load pictures and videos marked `crossorigin` from servers that only answer the original site.
 - Add `recordCanvases()` in `@databuddy/replay/canvas`, which records small pictures of canvases. It is off unless you pass it.
 - Replay a page in the light or dark look its visitor had. Recordings now note whether the visitor prefers dark, prefers less motion, and uses a mouse or touch, and playback answers the page's stylesheets with that. Before, the viewer's own device decided, so a dark page replayed light and a phone page got its mouse styles. A visitor who switches while recorded switches in the replay. Older recordings play as before.

@@ -98,7 +98,8 @@ export function createReplayRenderer(
 	const sheets = new Map<number, CSSStyleSheet>();
 	const playbackSheets = new Map<Document, CSSStyleSheet>();
 	let paused = true;
-	let media: string[] | undefined;
+	/** Which of the visitor's own settings held. Older recordings don't say. */
+	let media: string | undefined;
 	const scrolls = new Map<Element | Document, ScrollToOptions>();
 	const pendingScrolls = new Set<Element | Document>();
 	// Safari runs no listeners inside a scriptless frame, so the page is also watched from outside.
@@ -258,12 +259,12 @@ export function createReplayRenderer(
 		const held = media;
 		return held
 			? query.replace(VISITOR_QUERY, (_, name: string, value?: string) => {
-					const feature = `${name}:`.toLowerCase();
-					const any = held.some((item) => item.startsWith(feature));
+					const feature = `(${name}:`.toLowerCase();
+					const any = held.includes(feature);
 					const holds = /^no/i.test(value ?? "")
 						? !any
 						: value
-							? held.includes(feature + value.toLowerCase())
+							? held.includes(`${feature}${value.toLowerCase()})`)
 							: any;
 					return holds ? "(min-width:0)" : "(max-width:0)";
 				})
@@ -722,6 +723,9 @@ export function createReplayRenderer(
 						: data.isSVG
 							? doc.createElementNS("http://www.w3.org/2000/svg", data.tagName)
 							: doc.createElement(tag);
+				if (typeof data.attributes?.rr_media === "string") {
+					media = data.attributes.rr_media;
+				}
 				if (tag === "iframe") {
 					el.setAttribute("sandbox", "allow-same-origin");
 				}
@@ -1195,6 +1199,7 @@ export function createReplayRenderer(
 	}
 
 	function clearPageState() {
+		media = undefined;
 		pageSize.disconnect();
 		roots.clear();
 		undrawn.clear();
@@ -1220,7 +1225,6 @@ export function createReplayRenderer(
 		try {
 			if (event.type === EVENT_META) {
 				resize(event.data);
-				media = event.data.media ?? media;
 			} else if (event.type === EVENT_FULL_SNAPSHOT && frame.contentDocument) {
 				clearPageState();
 				pageStart = timestamp;
@@ -1413,9 +1417,6 @@ export function createReplayRenderer(
 		move,
 		scrollOf,
 		resize,
-		setMedia(value: string[] | undefined) {
-			media = value;
-		},
 		paint,
 		catchUpAnimations,
 		setPaused,

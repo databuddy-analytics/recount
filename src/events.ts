@@ -109,12 +109,6 @@ export interface Viewport {
 	height: number;
 }
 
-export interface PageMeta extends Viewport {
-	href: string;
-	/** Which of the visitor's settings held, such as `prefers-color-scheme:dark`. */
-	media?: string[];
-}
-
 export interface Point {
 	x: number;
 	y: number;
@@ -205,7 +199,7 @@ export type ReplayEvent = { timestamp: number } & (
 			type: typeof EventType.DomContentLoaded | typeof EventType.Load;
 			data: Record<string, never>;
 	  }
-	| { type: typeof EventType.Meta; data: PageMeta }
+	| { type: typeof EventType.Meta; data: Viewport & { href: string } }
 	| {
 			type: typeof EventType.FullSnapshot;
 			data: {
